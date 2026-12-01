@@ -93,6 +93,7 @@ def _load_fast_layer_norm_cuda_v2() -> Any:
                         )
                     ],
                     extra_include_paths=[os.path.join(current_dir, "kernel")],
+                    build_directory=current_dir,
                 )
                 extension = _validate_fast_layer_norm_extension(extension)
             except Exception as error:

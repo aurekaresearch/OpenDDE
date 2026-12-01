@@ -2,31 +2,61 @@
   "schema_version": 1,
   "package": {
     "name": "opendde",
-    "version": "1.2.0"
+    "version": "2.0.0"
   },
   "source": {
     "repository": "https://huggingface.co/aurekaresearch/OpenDDE",
-    "revision": "eddd563ce96571f784012edd8f045181c8f8627d",
-    "verified_at": "2026-07-16"
+    "revision": "e37b53cd1a703bb96a51daa48981126721768369",
+    "verified_at": "2026-12-01"
   },
-  "default_model": "opendde_v1",
+  "default_model": "opendde_v2",
   "models": [
+    {
+      "name": "opendde_v2",
+      "status": "supported",
+      "license": "OpenDDE-v2 Community License",
+      "license_file": "LICENSE-OpenDDE-v2.md",
+      "parameter_count": 1021060914,
+      "data_cutoff": "2025-06-30",
+      "compatible_package_versions": ">=2.0.0,<3.0.0",
+      "default_checkpoint": "opendde_v2.pt",
+      "checkpoints": [
+        {
+          "filename": "opendde_v2.pt",
+          "path": "checkpoints/v2/opendde_v2.pt",
+          "variant": "general-purpose",
+          "size_bytes": 2043703343,
+          "sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492"
+        },
+        {
+          "filename": "opendde_v2_co.pt",
+          "path": "checkpoints/v2/opendde_v2_co.pt",
+          "variant": "design-optimized",
+          "size_bytes": 2043716810,
+          "sha256": "230f9e30e3075ab31d8ccc8fabc27042b78f82d4c58202d435ddd5681c82c27d"
+        }
+      ]
+    },
     {
       "name": "opendde_v1",
       "status": "supported",
+      "license": "Apache-2.0",
+      "license_file": "LICENSE",
       "parameter_count": 655791538,
       "data_cutoff": "2021-09-30",
-      "compatible_package_versions": ">=1.0.0,<2.0.0",
+      "compatible_package_versions": ">=1.0.0,<3.0.0",
       "default_checkpoint": "opendde.pt",
       "checkpoints": [
         {
           "filename": "opendde.pt",
+          "path": "checkpoints/v1/opendde.pt",
           "variant": "general-purpose",
           "size_bytes": 2625249069,
           "sha256": "7b826620390afad877ee2babc6a4d0df81b94d3a0be030959853d6a7da0807cc"
         },
         {
           "filename": "opendde_abag.pt",
+          "path": "checkpoints/v1/opendde_abag.pt",
           "variant": "antibody-antigen",
           "size_bytes": 2625271509,
           "sha256": "5cf37441ddef2a2f148b81dd4a218ad274f996fecaf17dec901ab6cf1351713d"

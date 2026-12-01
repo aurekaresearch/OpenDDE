@@ -37,7 +37,7 @@ GPU_OPTIONAL_IMPORT_TARGETS = {
 GPU_OPTIONAL_DISTRIBUTIONS = {
     "cuequivariance": "cuequivariance",
     "cuequivariance_torch": "cuequivariance-torch",
-    "cuequivariance_ops_torch": "cuequivariance-ops-torch-cu12",
+    "cuequivariance_ops_torch": "cuequivariance-ops-torch-cu13",
 }
 
 
@@ -320,8 +320,7 @@ def get_cuequivariance_runtime_status(
         return CuEquivarianceRuntimeStatus(
             "cuEquivariance optional packages are missing or unusable: "
             f"{details}. Install matching packages with: python -m pip install "
-            '"opendde[gpu]", or select the validated CUDA 12.6 backend with: '
-            'uv pip install --torch-backend cu126 "opendde[gpu]".'
+            '"opendde[gpu]", or with uv: uv pip install "opendde[gpu]".'
         )
 
     return CuEquivarianceRuntimeStatus()
@@ -383,8 +382,8 @@ def _runtime_recommendation(
     if selected_device is not None and selected_device.type == "mps":
         return (
             "Apple Metal (MPS) inference is available. OpenDDE defaults to BF16 "
-            "(FP32 before macOS 14) and torch triangle kernels; the cuEquivariance "
-            "extra is CUDA-only."
+            "(FP32 before macOS 14) and torch triangle kernels; the GPU extra "
+            "is CUDA-only."
         )
     if selected_device is not None and selected_device.type == "cuda":
         if platform.system() == "Windows":
@@ -402,9 +401,9 @@ def _runtime_recommendation(
             )
         return (
             "PyTorch CUDA inference is available with torch triangle kernels. "
-            "For optional Linux x86_64 cuEquivariance kernels, run: python -m "
-            'pip install "opendde[gpu]", or select the validated CUDA 12.6 '
-            'backend with: uv pip install --torch-backend cu126 "opendde[gpu]".'
+            "For optional Linux x86_64 OpenDDE-Kernel and cuEquivariance kernels, "
+            'run: python -m pip install "opendde[gpu]" or '
+            'uv pip install "opendde[gpu]".'
         )
     if torch_info.mps_built and not torch_info.mps_available:
         return (
@@ -470,8 +469,8 @@ def format_doctor_report() -> str:
             "- Standard PyPI install: python -m pip install opendde",
             '- Standard PyPI GPU extra: python -m pip install "opendde[gpu]"',
             "- Validated CPU backend: uv pip install --torch-backend cpu opendde",
-            "- Validated Linux CUDA 12.6 with cuEquivariance: uv pip install "
-            '--torch-backend cu126 "opendde[gpu]"',
+            "- Validated Linux x86_64 GPU stack (OpenDDE-Kernel + cuEquivariance "
+            'CUDA 13.0): uv pip install "opendde[gpu]"',
             "- Optional automatic PyTorch backend: uv pip install "
             "--torch-backend auto opendde",
             "- PyPI publishes one OpenDDE package. uv can select the PyTorch "

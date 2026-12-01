@@ -39,7 +39,7 @@ def _checkpoint_manifest(
         "source": {
             "repository": "https://example.test/opendde",
             "revision": "a" * 40,
-            "verified_at": "2026-07-16",
+            "verified_at": "2026-12-01",
         },
         "default_model": model_name,
         "models": [
@@ -48,7 +48,7 @@ def _checkpoint_manifest(
                 "status": "supported",
                 "parameter_count": 1,
                 "data_cutoff": "2026-01-01",
-                "compatible_package_versions": ">=1.0.0,<2.0.0",
+                "compatible_package_versions": ">=2.0.0,<3.0.0",
                 "default_checkpoint": filename,
                 "checkpoints": [
                     {
@@ -78,21 +78,35 @@ def test_model_manifest_matches_package_and_runtime_assets():
     manifest = load_model_manifest()
     model = get_model_manifest(DEFAULT_MODEL_NAME, manifest)
     checkpoint = get_checkpoint_manifest(model, model["default_checkpoint"])
+    v1_model = get_model_manifest("opendde_v1", manifest)
 
     assert manifest["package"] == {"name": "opendde", "version": __version__}
     assert manifest["default_model"] == DEFAULT_MODEL_NAME
     assert get_default_model_manifest(manifest) is model
     assert manifest["source"]["revision"] == DEFAULT_ASSET_REVISION
     assert {item["filename"] for item in model["checkpoints"]} == {
+        "opendde_v2.pt",
+        "opendde_v2_co.pt",
+    }
+    assert model["default_checkpoint"] == "opendde_v2.pt"
+    assert {item["filename"] for item in v1_model["checkpoints"]} == {
         "opendde.pt",
         "opendde_abag.pt",
     }
-    assert model["default_checkpoint"] == "opendde.pt"
+    assert v1_model["default_checkpoint"] == "opendde.pt"
     assert MANAGED_ASSETS[DEFAULT_MODEL_NAME].size == checkpoint["size_bytes"]
     assert MANAGED_ASSETS[DEFAULT_MODEL_NAME].sha256 == checkpoint["sha256"]
+    assert checkpoint_url("opendde_v2.pt", manifest) == (
+        f"{manifest['source']['repository']}/resolve/"
+        f"{manifest['source']['revision']}/checkpoints/v2/opendde_v2.pt"
+    )
+    assert checkpoint_url("opendde_v2_co.pt", manifest) == (
+        f"{manifest['source']['repository']}/resolve/"
+        f"{manifest['source']['revision']}/checkpoints/v2/opendde_v2_co.pt"
+    )
     assert checkpoint_url("opendde.pt", manifest) == (
         f"{manifest['source']['repository']}/resolve/"
-        f"{manifest['source']['revision']}/opendde.pt"
+        f"{manifest['source']['revision']}/checkpoints/v1/opendde.pt"
     )
 
 
@@ -200,7 +214,7 @@ def test_download_script_verifies_and_repairs_released_checkpoint(tmp_path):
     source = source_dir / "future_release.pt"
     source.write_bytes(b"small released checkpoint")
     manifest_path = _write_checkpoint_manifest(
-        tmp_path, source.name, source.read_bytes(), model_name="opendde_v1"
+        tmp_path, source.name, source.read_bytes(), model_name="opendde_v2"
     )
     root = tmp_path / "data"
     command = [
@@ -217,7 +231,7 @@ def test_download_script_verifies_and_repairs_released_checkpoint(tmp_path):
         "--model-manifest",
         str(manifest_path),
     ]
-    env = {"PATH": os.environ["PATH"]}
+    env = {"PATH": os.environ["PATH"], "OPENDDE_PYTHON": sys.executable}
 
     first = subprocess.run(
         command,
@@ -281,7 +295,7 @@ def test_download_script_preserves_target_when_copy_fails(tmp_path):
     source = tmp_path / "future_release.pt"
     source.write_bytes(b"new checkpoint")
     manifest_path = _write_checkpoint_manifest(
-        tmp_path, source.name, source.read_bytes(), model_name="opendde_v1"
+        tmp_path, source.name, source.read_bytes(), model_name="opendde_v2"
     )
     root = tmp_path / "data"
     target = root / "checkpoint" / source.name
@@ -335,7 +349,7 @@ def test_download_script_verifies_official_filename_for_custom_model(tmp_path):
         tmp_path,
         source.name,
         released_contents,
-        model_name="opendde_v1",
+        model_name="opendde_v2",
     )
     root = tmp_path / "data"
 

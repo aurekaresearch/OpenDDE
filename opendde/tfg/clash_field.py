@@ -1,40 +1,30 @@
 """Cell-list clash kernel for rigid-body guidance.
 
-For K candidate placements of a moving cloud against a fixed cloud, the kernel computes the soft-overlap energy
-sum relu(0.85 (ra + rb) - d)^2 (accumulated in float64, rounded to fp32 once), the deepest severe overlap
-max relu(0.75 (ra + rb) - d), the gradient in the dense form, and, given a reference pose, whether a pair is severe
-at a placement that was not severe at the reference pose.
+For K candidate placements of a moving cloud against a fixed cloud, the kernel computes
+the soft-overlap energy sum relu(0.85 (ra + rb) - d)^2 (accumulated in float64, rounded
+to fp32 once), the deepest severe overlap max relu(0.75 (ra + rb) - d), the gradient in
+the dense form, and, given a reference pose, whether a pair is severe at a placement
+that was not severe at the reference pose.
 
-Only pairs closer than the overlap cutoff contribute, so the fixed cloud is bucketed into a uniform grid and every
-moving point visits the 27 cells around it. Per-pair arithmetic reproduces torch.cdist(compute_mode=
-"donot_use_mm_for_euclid_dist") bit for bit: squares are rounded separately and added as (dx^2 + dz^2) + dy^2, the
-square root is IEEE, and fused multiply-add is disabled. cdist_order_matches() checks this for the installed torch.
-The accumulation order is fixed and uses no atomics, so equal inputs give equal outputs.
+Only pairs closer than the overlap cutoff contribute, so the fixed cloud is bucketed
+into a uniform grid and every moving point visits the 27 cells around it. Per-pair
+arithmetic reproduces torch.cdist(compute_mode= "donot_use_mm_for_euclid_dist") bit for
+bit: squares are rounded separately and added as (dx^2 + dz^2) + dy^2, the square root
+is IEEE, and fused multiply-add is disabled. clash_grid.cdist_order_matches() checks this for the
+installed torch. The accumulation order is fixed and uses no atomics, so equal inputs
+give equal outputs.
 """
 
 import torch
 import triton
 import triton.language as tl
 
-SOFT = 0.85
-HARD = 0.75
-MAX_CELLS = 2**24
-
-
-def skew_matrix(w):
-    z = torch.zeros_like(w[..., 0])
-    return torch.stack(
-        [
-            torch.stack([z, -w[..., 2], w[..., 1]], -1),
-            torch.stack([w[..., 2], z, -w[..., 0]], -1),
-            torch.stack([-w[..., 1], w[..., 0], z], -1),
-        ],
-        -2,
-    )
+from opendde.tfg.clash_grid import HARD, SOFT, build_cells
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Triton kernel: energy / depth / (gradient | new-severe-pair test) for K placements per instance
+# Triton kernel: energy / depth / (gradient | new-severe-pair test) for K placements per
+# instance
 # ----------------------------------------------------------------------------------------------------------------------
 @triton.jit
 def _field_kernel(
@@ -116,8 +106,9 @@ def _field_kernel(
             by = tl.load(Bs_ptr + idx * 3 + 1, mask=ok, other=0.0)
             bz = tl.load(Bs_ptr + idx * 3 + 2, mask=ok, other=0.0)
             rb = tl.load(rbs_ptr + idx, mask=ok, other=0.0)
-            # per-pair arithmetic identical to torch.cdist (squares rounded separately, summed as (dx^2 + dz^2) + dy^2, IEEE sqrt)
-            # and to the dense formulas (the kernel is launched with enable_fp_fusion=False so that a*b - c is not fused)
+            # per-pair arithmetic identical to torch.cdist (squares rounded separately,
+            # summed as (dx^2 + dz^2) + dy^2, IEEE sqrt) and to the dense formulas (the
+            # kernel is launched with enable_fp_fusion=False so that a*b - c is not fused)
             ddx = x - bx
             ddy = y - by
             ddz = z - bz
@@ -141,7 +132,8 @@ def _field_kernel(
                 coeff = tl.where(
                     d > 1.0e-6, tl.fdiv(-20.0 * o, d, ieee_rounding=True), 0.0
                 )
-                # gradient in the dense form: (sum_j coeff) * x - sum_j coeff * b_j, fp32 with fma accumulation
+                # gradient in the dense form: (sum_j coeff) * x - sum_j coeff * b_j, fp32
+                # with fma accumulation
                 sc += coeff
                 sbx = tl.fma(coeff, bx, sbx)
                 sby = tl.fma(coeff, by, sby)
@@ -157,44 +149,6 @@ def _field_kernel(
         tl.store(g_ptr + gb + 2, sc * z - sbz, mask=m)
 
 
-# ----------------------------------------------------------------------------------------------------------------------
-# spatial index
-# ----------------------------------------------------------------------------------------------------------------------
-def build_cells(B, rb, h):
-    S, N, _ = B.shape
-    while True:
-        lo = B.min(1).values - 0.5 * h
-        hi = B.max(1).values + 0.5 * h
-        dims = torch.ceil((hi - lo) / h).long() + 1
-        ncell_s = dims.prod(1)
-        if int(ncell_s.max()) <= MAX_CELLS:
-            break
-        h *= 2.0
-    c = torch.floor((B - lo[:, None]) / h).long()
-    c = torch.minimum(torch.clamp_min(c, 0), dims[:, None] - 1)
-    coff = torch.cumsum(ncell_s, 0) - ncell_s
-    cid = (
-        (c[..., 0] * dims[:, None, 1] + c[..., 1]) * dims[:, None, 2]
-        + c[..., 2]
-        + coff[:, None]
-    )
-    flat = cid.flatten()
-    order = torch.argsort(flat, stable=True)
-    ntot = int(ncell_s.sum())
-    cnt = torch.bincount(flat, minlength=ntot).to(torch.int32)
-    start = torch.cumsum(cnt, 0, dtype=torch.int32) - cnt
-    return dict(
-        Bs=B.reshape(-1, 3)[order].contiguous(),
-        rbs=rb.repeat(S)[order].contiguous(),
-        start=start.contiguous(),
-        cnt=cnt.contiguous(),
-        lo=lo.contiguous().float(),
-        dims=dims.to(torch.int32).contiguous(),
-        coff=coff.to(torch.int64).contiguous(),
-        h=h,
-    )
-
-
 def spatial_order(A, h):
     lo = A.min(1).values
     c = torch.floor((A - lo[:, None]) / h).long()
@@ -204,7 +158,8 @@ def spatial_order(A, h):
 
 
 class ClashField:
-    """Cell grid of the fixed cloud B (built once) and the moving cloud's point order (built once from X0)."""
+    """Cell grid of the fixed cloud B (built once) and the moving cloud's point order
+    (built once from X0)."""
 
     def __init__(self, B, rb, ra, X0, block=32, warps=1):
         self.block, self.warps = block, warps
@@ -279,17 +234,3 @@ class ClashField:
         depth = d_part.amax(1).view(S, K)
         new = (n_part.sum(1) > 0).view(S, K) if X_old is not None else None
         return clash, depth, new, (grad.view(S, K, M, 3) if with_grad else None)
-
-
-def cdist_order_matches(device="cuda", n=2000):
-    """True iff torch.cdist(donot_use_mm) on this torch/CUDA build equals sqrt((dx^2 + dz^2) + dy^2) with separately
-    rounded fp32 squares, the order the kernels reproduce. When it is False the kernels' per-pair distances can differ
-    from cdist by one fp32 ulp, and the callers use the dense path instead."""
-    g = torch.Generator(device="cpu").manual_seed(0)
-    X = (torch.rand(n, 3, generator=g) * 50).to(device)
-    B = (torch.rand(n, 3, generator=g) * 50).to(device)
-    d_ref = torch.cdist(X, B, compute_mode="donot_use_mm_for_euclid_dist")
-    diff = X[:, None, :] - B[None, :, :]
-    sq = diff * diff
-    d = torch.sqrt((sq[..., 0] + sq[..., 2]) + sq[..., 1])
-    return bool(torch.equal(d, d_ref))

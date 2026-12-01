@@ -14,10 +14,7 @@ def _module(calls):
         input_feature_dict["d_lm"] = torch.full((2,), float(len(calls)))
         return torch.ones(1), torch.ones(2), torch.ones(3)
 
-    return SimpleNamespace(
-        get_pairformer_output=get_pairformer_output,
-        _maybe_foldcp_mesh=lambda: None,
-    )
+    return SimpleNamespace(get_pairformer_output=get_pairformer_output)
 
 
 def _features(**extra):
@@ -28,7 +25,7 @@ def _features(**extra):
 
 def _run(module, features):
     return opendde.OpenDDE._trunk_with_cache(
-        module, features, N_cycle=1, inplace_safe=False, chunk_size=None
+        module, features, N_cycle=1, chunk_size=None
     )
 
 
@@ -60,9 +57,7 @@ def test_trunk_cache_key_follows_other_features_and_cycles(monkeypatch, tmp_path
     module = _module(calls)
     _run(module, _features())
     _run(module, _features(restype=torch.zeros(4, 2)))
-    opendde.OpenDDE._trunk_with_cache(
-        module, _features(), N_cycle=2, inplace_safe=False, chunk_size=None
-    )
+    opendde.OpenDDE._trunk_with_cache(module, _features(), N_cycle=2, chunk_size=None)
     assert len(calls) == 3
 
 
@@ -71,17 +66,6 @@ def test_trunk_cache_read_only_mode_does_not_write(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENDDE_TRUNK_CACHE_MODE", "r")
     calls = []
     module = _module(calls)
-    _run(module, _features())
-    _run(module, _features())
-    assert len(calls) == 2
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_trunk_cache_is_bypassed_under_foldcp(monkeypatch, tmp_path):
-    monkeypatch.setenv("OPENDDE_TRUNK_CACHE", str(tmp_path))
-    calls = []
-    module = _module(calls)
-    module._maybe_foldcp_mesh = lambda: object()
     _run(module, _features())
     _run(module, _features())
     assert len(calls) == 2

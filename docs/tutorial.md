@@ -1,7 +1,7 @@
 # OpenDDE Tutorial
 
 
-A short walkthrough using files in [`examples/cofold/`](../examples/cofold). For install and
+A short walkthrough using files in [`examples/`](../examples). For install and
 runtime data setup, see [inference_instructions.md](./inference_instructions.md)
 or [docker_installation.md](./docker_installation.md).
 
@@ -10,22 +10,21 @@ or [docker_installation.md](./docker_installation.md).
 Run commands from the repository root:
 
 ```bash
-opendde doctor
 export OPENDDE_ROOT_DIR=/path/to/opendde_data
 ```
 
 Prediction needs:
 
 ```text
-$OPENDDE_ROOT_DIR/checkpoint/opendde.pt
+$OPENDDE_ROOT_DIR/checkpoint/opendde_v2.pt
 $OPENDDE_ROOT_DIR/common/
 ```
 
-Released checkpoints keep the filenames `opendde.pt` and `opendde_abag.pt`.
-Their download links and digests live in
+Released checkpoints keep the filenames `opendde_v2.pt`, `opendde.pt` and
+`opendde_abag.pt`. Their download links and digests live in
 [supported_models.md](./supported_models.md). Place them under
-`$OPENDDE_ROOT_DIR/checkpoint/`, preserving those filenames. Pass
-`opendde_abag.pt` directly with `--load_checkpoint_path` for ABAG runs.
+`$OPENDDE_ROOT_DIR/checkpoint/`, preserving those filenames. For ABAG runs pass
+`-n opendde_v2 --load_checkpoint_path` with `opendde_abag.pt`.
 
 ```bash
 bash scripts/download_opendde_data.sh \
@@ -33,9 +32,8 @@ bash scripts/download_opendde_data.sh \
   --skip-search-database
 ```
 
-The helper checks the released checkpoint's byte size and SHA-256 against the
-bundled manifest before installation and prepares the required `common/`
-runtime files in the same command.
+The helper installs the released checkpoint and prepares the required
+`common/` runtime files in the same command.
 
 Template/RNA-MSA preprocessing also needs `hmmer`; template inference may need
 `kalign`.
@@ -43,14 +41,14 @@ Template/RNA-MSA preprocessing also needs `hmmer`; template inference may need
 ## 2. Compatibility prediction
 
 This disables external features and keeps the standard step/cycle counts.
-Inference defaults to `bf16` (TF32 off) and `auto` triangle kernels (PyTorch on CPU), so no
+Inference defaults to `bf16` and `auto` triangle kernels (PyTorch on CPU), so no
 extra dtype or kernel flags are needed:
 
 ```bash
-opendde pred \
+python runner/batch_inference.py pred \
   -i examples/cofold/input.json \
   -o ./output \
-  -n opendde_v1 \
+  -n opendde_v2 \
   --use_msa false \
   --use_template false \
   --use_rna_msa false \
@@ -94,7 +92,7 @@ Entity keys include `proteinChain`, `dnaSequence`, `rnaSequence`, `ligand`, and
 Convert a PDB/CIF instead of writing JSON by hand:
 
 ```bash
-opendde json -i examples/cofold/structures/7pzb.pdb -o ./output --altloc first
+python runner/batch_inference.py json -i examples/cofold/structures/7pzb.pdb -o ./output --altloc first
 ```
 
 ## 4. Use precomputed MSA/template features
@@ -103,10 +101,10 @@ opendde json -i examples/cofold/structures/7pzb.pdb -o ./output --altloc first
 already contains `pairedMsaPath`, `unpairedMsaPath`, and `templatesPath`:
 
 ```bash
-opendde pred \
+python runner/batch_inference.py pred \
   -i examples/cofold/template/example_9fm7.json \
   -o ./output \
-  -n opendde_v1 \
+  -n opendde_v2 \
   --use_msa true \
   --use_template true \
   --use_rna_msa false
@@ -117,25 +115,23 @@ opendde pred \
 For an input without MSA/template paths:
 
 ```bash
-opendde prep -i examples/cofold/example_without_msa.json -o ./output
+python runner/batch_inference.py prep -i examples/cofold/example_without_msa.json -o ./output
 ```
 
-This writes the updated JSON under
-`./output/.opendde_preprocessed/<input-hash>/example_without_msa-final-updated.json`
-and logs its path. Predict from that updated JSON:
+This writes an updated JSON next to the input. Predict from that updated JSON:
 
 ```bash
-opendde pred \
-  -i ./output/.opendde_preprocessed/<input-hash>/example_without_msa-final-updated.json \
+python runner/batch_inference.py pred \
+  -i examples/cofold/example_without_msa-final-updated.json \
   -o ./output \
-  -n opendde_v1 \
+  -n opendde_v2 \
   --use_msa true \
   --use_template true \
   --use_rna_msa false
 ```
 
-For protein MSA only, use `opendde msa`. For protein MSA + template only, use
-`opendde mt`.
+For protein MSA only, use `python runner/batch_inference.py msa`. For protein MSA + template only, use
+`python runner/batch_inference.py mt`.
 
 ## 6. RNA MSA example
 
@@ -143,14 +139,31 @@ For protein MSA only, use `opendde msa`. For protein MSA + template only, use
 contains a precomputed RNA MSA:
 
 ```bash
-opendde pred \
+python runner/batch_inference.py pred \
   -i examples/cofold/rna_msa/example_9gmw_2.json \
   -o ./output \
-  -n opendde_v1 \
+  -n opendde_v2 \
   --use_rna_msa true
 ```
 
-To generate RNA MSA for your own RNA input, run `opendde prep` first.
+To generate RNA MSA for your own RNA input, run `python runner/batch_inference.py prep` first.
+
+## 7. Distance constraints
+
+[`examples/constraint/example_constraint_msa.json`](../examples/constraint/example_constraint_msa.json)
+pairs each job with a `distance_constraint` variant (residue site, residue pair,
+residue–ligand pair) that conditions `opendde_v2`:
+
+```bash
+python runner/batch_inference.py pred \
+  -i examples/constraint/example_constraint_msa.json \
+  -o ./output \
+  -n opendde_v2 \
+  --use_msa true
+```
+
+See the [README](../README.md#constraints) for `distance_constraint` and the
+TFG-guided `constraint` field.
 
 ## More details
 

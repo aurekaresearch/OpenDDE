@@ -6,6 +6,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from opendde.data.constraint.distance_constraint import (
+    N_DISTANCE_CONSTRAINT_CHANNELS,
+    validate_distance_constraint_tensor,
+)
 from opendde.model.modules.primitives import LinearNoBias
 from opendde.model.modules.transformer import AtomAttentionEncoder
 
@@ -43,13 +47,11 @@ class InputFeatureEmbedder(nn.Module):
     def forward(
         self,
         input_feature_dict: dict[str, Any],
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
     ) -> torch.Tensor:
         """
         Args:
             input_feature_dict (Dict[str, Any]): dict of input features
-            inplace_safe (bool): Whether it is safe to use inplace operations. Defaults to False.
             chunk_size (Optional[int]): Chunk size for memory-efficient operations. Defaults to None.
 
         Returns:
@@ -67,7 +69,6 @@ class InputFeatureEmbedder(nn.Module):
             input_feature_dict["d_lm"],
             input_feature_dict["v_lm"],
             input_feature_dict["pad_info"],
-            inplace_safe=inplace_safe,
             chunk_size=chunk_size,
         )  # [..., N_token, c_token]
         # Concatenate the per-token features.
@@ -82,130 +83,6 @@ class InputFeatureEmbedder(nn.Module):
         )
 
         return s_inputs
-
-
-class LazyRelativePositionEncodingFeatures:
-    """Compact relp inputs that can materialize dense one-hot rows on demand."""
-
-    def __init__(
-        self,
-        asym_id: torch.Tensor,
-        residue_index: torch.Tensor,
-        entity_id: torch.Tensor,
-        token_index: torch.Tensor,
-        sym_id: torch.Tensor,
-        r_max: int,
-        s_max: int,
-    ) -> None:
-        self.asym_id = asym_id
-        self.residue_index = residue_index
-        self.entity_id = entity_id
-        self.token_index = token_index
-        self.sym_id = sym_id
-        self.r_max = r_max
-        self.s_max = s_max
-
-    @property
-    def n_token(self) -> int:
-        return int(self.asym_id.shape[-1])
-
-    @property
-    def feature_dim(self) -> int:
-        return 4 * self.r_max + 2 * self.s_max + 7
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        return (*self.asym_id.shape[:-1], self.n_token, self.n_token, self.feature_dim)
-
-    @property
-    def device(self) -> torch.device:
-        return self.asym_id.device
-
-    def materialize(
-        self,
-        row_slice: slice = slice(None),
-        col_slice: slice = slice(None),
-        feature_slice: slice = slice(None),
-    ) -> torch.Tensor:
-        asym_row = self.asym_id[..., row_slice]
-        asym_col = self.asym_id[..., col_slice]
-        residue_row = self.residue_index[..., row_slice]
-        residue_col = self.residue_index[..., col_slice]
-        entity_row = self.entity_id[..., row_slice]
-        entity_col = self.entity_id[..., col_slice]
-        token_row = self.token_index[..., row_slice]
-        token_col = self.token_index[..., col_slice]
-        sym_row = self.sym_id[..., row_slice]
-        sym_col = self.sym_id[..., col_slice]
-
-        b_same_chain = (asym_row[..., :, None] == asym_col[..., None, :]).long()
-        b_same_residue = (residue_row[..., :, None] == residue_col[..., None, :]).long()
-        b_same_entity = (entity_row[..., :, None] == entity_col[..., None, :]).long()
-
-        d_residue = torch.clip(
-            input=residue_row[..., :, None] - residue_col[..., None, :] + self.r_max,
-            min=0,
-            max=2 * self.r_max,
-        ) * b_same_chain + (1 - b_same_chain) * (2 * self.r_max + 1)
-        # Fill a single pre-allocated float buffer section by section instead of
-        # concatenating int64 one-hots: ``torch.cat`` would hold every operand
-        # plus the joined result plus its float copy alive at once.
-        relp = torch.empty(
-            (*d_residue.shape, self.feature_dim),
-            dtype=torch.float32,
-            device=d_residue.device,
-        )
-        offset = 0
-        position_dim = 2 * (self.r_max + 1)
-        position = F.one_hot(d_residue, position_dim)
-        relp[..., offset : offset + position_dim].copy_(position)
-        del d_residue, position
-        offset += position_dim
-
-        d_token = torch.clip(
-            input=token_row[..., :, None] - token_col[..., None, :] + self.r_max,
-            min=0,
-            max=2 * self.r_max,
-        ) * b_same_chain * b_same_residue + (1 - b_same_chain * b_same_residue) * (
-            2 * self.r_max + 1
-        )
-        token = F.one_hot(d_token, position_dim)
-        relp[..., offset : offset + position_dim].copy_(token)
-        del d_token, token
-        offset += position_dim
-
-        relp[..., offset].copy_(b_same_entity)
-        offset += 1
-
-        d_chain = torch.clip(
-            input=sym_row[..., :, None] - sym_col[..., None, :] + self.s_max,
-            min=0,
-            max=2 * self.s_max,
-        ) * b_same_entity + (1 - b_same_entity) * (2 * self.s_max + 1)
-        chain_dim = 2 * (self.s_max + 1)
-        chain = F.one_hot(d_chain, chain_dim)
-        relp[..., offset : offset + chain_dim].copy_(chain)
-        return relp[..., feature_slice]
-
-    def __getitem__(self, index: Any) -> torch.Tensor:
-        if not isinstance(index, tuple):
-            index = (index,)
-        if index and index[0] is Ellipsis:
-            index = index[1:]
-        if len(index) == 3:
-            row_slice, col_slice, feature_slice = index
-        elif len(index) == 2:
-            row_slice, col_slice = index
-            feature_slice = slice(None)
-        else:
-            raise IndexError(
-                "LazyRelativePositionEncodingFeatures supports row/column/feature slices only."
-            )
-        if isinstance(row_slice, int):
-            row_slice = slice(row_slice, row_slice + 1)
-        if isinstance(col_slice, int):
-            col_slice = slice(col_slice, col_slice + 1)
-        return self.materialize(row_slice, col_slice, feature_slice)
 
 
 class RelativePositionEncoding(nn.Module):
@@ -234,9 +111,7 @@ class RelativePositionEncoding(nn.Module):
             "token_index": 1,
         }
 
-    def generate_relp(
-        self, input_feature_dict: dict[str, Any], lazy: bool = False
-    ) -> dict[str, Any]:
+    def generate_relp(self, input_feature_dict: dict[str, Any]) -> dict[str, Any]:
         """asym_id, residue_index, entity_id, token_index, sym_id"""
         with torch.no_grad():
             asym_id = input_feature_dict["asym_id"]
@@ -244,18 +119,6 @@ class RelativePositionEncoding(nn.Module):
             entity_id = input_feature_dict["entity_id"]
             token_index = input_feature_dict["token_index"]
             sym_id = input_feature_dict["sym_id"]
-
-            if lazy:
-                input_feature_dict["relp"] = LazyRelativePositionEncodingFeatures(
-                    asym_id=asym_id,
-                    residue_index=residue_index,
-                    entity_id=entity_id,
-                    token_index=token_index,
-                    sym_id=sym_id,
-                    r_max=self.r_max,
-                    s_max=self.s_max,
-                )
-                return input_feature_dict
 
             b_same_chain = (
                 asym_id[..., :, None] == asym_id[..., None, :]
@@ -311,9 +174,35 @@ class RelativePositionEncoding(nn.Module):
             torch.Tensor: relative position encoding
                 [..., N_token, N_token, c_z]
         """
-        if isinstance(relp_feature, LazyRelativePositionEncodingFeatures):
-            relp_feature = relp_feature.materialize()
         return self.linear_no_bias(relp_feature)
+
+
+class ConstraintEmbedder(nn.Module):
+    """Project canonical distance constraints into pair space."""
+
+    def __init__(self, c_z: int) -> None:
+        super().__init__()
+        self.distance_z_embedder = LinearNoBias(
+            in_features=N_DISTANCE_CONSTRAINT_CHANNELS,
+            out_features=c_z,
+            initializer="zeros",
+        )
+
+    def forward(
+        self,
+        constraint_feature_dict: Optional[dict[str, Any]] = None,
+    ) -> Optional[torch.Tensor]:
+        if constraint_feature_dict is None:
+            return None
+        if "distance" not in constraint_feature_dict:
+            raise KeyError("constraint_feature requires distance")
+        distance = validate_distance_constraint_tensor(
+            constraint_feature_dict["distance"],
+            name="constraint_feature['distance']",
+        )
+        return self.distance_z_embedder(
+            distance.to(dtype=self.distance_z_embedder.weight.dtype)
+        )
 
 
 class FourierEmbedding(nn.Module):

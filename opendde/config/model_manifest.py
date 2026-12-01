@@ -85,6 +85,24 @@ def source_root(manifest: dict[str, Any] | None = None) -> str:
     return f"{source['repository']}/resolve/{source['revision']}"
 
 
+def checkpoint_relative_path(
+    checkpoint_filename: str,
+    manifest: dict[str, Any] | None = None,
+    *,
+    model_name: str | None = None,
+) -> str:
+    """Return the remote relative path of one released checkpoint."""
+    if manifest is None:
+        manifest = load_model_manifest()
+    if model_name is None:
+        checkpoint = find_checkpoint_manifest(checkpoint_filename, manifest)
+    else:
+        checkpoint = get_checkpoint_manifest(
+            get_model_manifest(model_name, manifest), checkpoint_filename
+        )
+    return str(checkpoint.get("path") or checkpoint["filename"]).lstrip("/")
+
+
 def checkpoint_url(
     checkpoint_filename: str,
     manifest: dict[str, Any] | None = None,
@@ -94,13 +112,10 @@ def checkpoint_url(
     """Resolve one released checkpoint URL from the manifest source identity."""
     if manifest is None:
         manifest = load_model_manifest()
-    if model_name is None:
-        find_checkpoint_manifest(checkpoint_filename, manifest)
-    else:
-        get_checkpoint_manifest(
-            get_model_manifest(model_name, manifest), checkpoint_filename
-        )
-    return f"{source_root(manifest)}/{checkpoint_filename}"
+    remote_path = checkpoint_relative_path(
+        checkpoint_filename, manifest, model_name=model_name
+    )
+    return f"{source_root(manifest)}/{remote_path}"
 
 
 def _checkpoint_sha256(path: str | Path) -> str:

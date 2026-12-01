@@ -1,10 +1,9 @@
-# SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Aureka AI Research
+from collections import defaultdict
 from typing import Optional, Union
 
 import numpy as np
 import torch
-from biotite.structure import Atom, AtomArray
+from biotite.structure import Atom, AtomArray, get_residue_starts
 from sklearn.neighbors import KDTree
 
 from opendde.data.constants import STD_RESIDUES, STD_RESIDUES_WITH_GAP, get_all_elems
@@ -19,22 +18,57 @@ class Featurizer(object):
         cropped_token_array (TokenArray): TokenArray object after cropping
         cropped_atom_array (AtomArray): AtomArray object after cropping
         ref_pos_augment (bool): Boolean indicating whether apply random rotation and translation on ref_pos
+        lig_atom_rename (bool): Boolean indicating whether rename atom name for ligand atoms
         include_discont_poly_poly_bonds (bool): Boolean indicating whether
                                         include discontinuous polymer-polymer bonds
+        include_all_bonds_in_loss_mask (bool): Include every modeled covalent bond
+                                        in ``bond_mask`` instead of only
+                                        ligand-polymer links.
+        use_res_id_polymer_fallback (bool): Whether adjacent residue IDs may fill
+                                        missing polymer backbone edges.
     """
 
     def __init__(
         self,
         cropped_token_array: TokenArray,
         cropped_atom_array: AtomArray,
+        label_coordinate: torch.Tensor | np.ndarray | None = None,
+        label_coordinate_mask: torch.Tensor | np.ndarray | None = None,
         ref_pos_augment: bool = True,
+        lig_atom_rename: bool = False,
         include_discont_poly_poly_bonds: bool = False,
+        include_all_bonds_in_loss_mask: bool = False,
+        use_res_id_polymer_fallback: bool = True,
     ) -> None:
         self.cropped_token_array = cropped_token_array
 
         self.cropped_atom_array = cropped_atom_array
+        self.label_coordinate = label_coordinate
+        self.label_coordinate_mask = label_coordinate_mask
+        if (label_coordinate is None) != (label_coordinate_mask is None):
+            raise ValueError(
+                "label_coordinate and label_coordinate_mask must be provided together"
+            )
+        if label_coordinate is not None:
+            coordinate_shape = tuple(label_coordinate.shape)
+            mask_shape = tuple(label_coordinate_mask.shape)
+            expected_coordinate_shape = (len(cropped_atom_array), 3)
+            expected_mask_shape = (len(cropped_atom_array),)
+            if coordinate_shape != expected_coordinate_shape:
+                raise ValueError(
+                    "label_coordinate must match the model atom space: "
+                    f"expected {expected_coordinate_shape}, got {coordinate_shape}"
+                )
+            if mask_shape != expected_mask_shape:
+                raise ValueError(
+                    "label_coordinate_mask must match the model atom space: "
+                    f"expected {expected_mask_shape}, got {mask_shape}"
+                )
         self.ref_pos_augment = ref_pos_augment
+        self.lig_atom_rename = lig_atom_rename
         self.include_discont_poly_poly_bonds = include_discont_poly_poly_bonds
+        self.include_all_bonds_in_loss_mask = include_all_bonds_in_loss_mask
+        self.use_res_id_polymer_fallback = use_res_id_polymer_fallback
 
     @staticmethod
     def encoder(
@@ -50,14 +84,13 @@ class Featurizer(object):
         Returns:
             torch.Tensor: A tensor representing the binary encoding of the input values.
         """
+        num_keys = len(encode_def_dict_or_list)
         if isinstance(encode_def_dict_or_list, dict):
-            num_keys = len(encode_def_dict_or_list)
             assert num_keys == max(encode_def_dict_or_list.values()) + 1, (
                 "Do not use discontinuous number, which might causing potential bugs in the code"
             )
             idx_map = encode_def_dict_or_list
         elif isinstance(encode_def_dict_or_list, list):
-            num_keys = len(encode_def_dict_or_list)
             idx_map = {key: idx for idx, key in enumerate(encode_def_dict_or_list)}
         else:
             raise TypeError(
@@ -149,13 +182,9 @@ class Featurizer(object):
             # For DNA and RNA
             abc_atom_name = [r"C1'", r"C3'", r"C4'"]
 
-        idx_in_atom_indices = []
-        for i in abc_atom_name:
-            if centre_atom.mol_type == "protein" and "N" not in token.atom_names:
-                return 0, [-1, -1, -1]
-            elif centre_atom.mol_type != "protein" and "C1'" not in token.atom_names:
-                return 0, [-1, -1, -1]
-            idx_in_atom_indices.append(token.atom_names.index(i))
+        if any(atom_name not in token.atom_names for atom_name in abc_atom_name):
+            return 0, [-1, -1, -1]
+        idx_in_atom_indices = [token.atom_names.index(name) for name in abc_atom_name]
         # Protein/DNA/RNA always has frame
         has_frame = 1
         frame_atom_index = [token.atom_indices[i] for i in idx_in_atom_indices]
@@ -165,7 +194,7 @@ class Featurizer(object):
     def get_lig_frame(
         token: Token,
         centre_atom: Atom,
-        lig_res_ref_conf_kdtree: dict[str, tuple[Optional[KDTree], np.ndarray]],
+        lig_res_ref_conf_kdtree: dict[str, tuple[KDTree, list[int]]],
         ref_pos: torch.Tensor,
         ref_mask: torch.Tensor,
     ) -> tuple[int, list[int]]:
@@ -217,7 +246,7 @@ class Featurizer(object):
                     is_colinear = theta_degrees <= 25 or theta_degrees >= 155
                     if is_colinear:
                         has_frame = 0
-        return int(has_frame), frame_atom_index
+        return has_frame, frame_atom_index
 
     @staticmethod
     def get_token_frame(
@@ -353,6 +382,30 @@ class Featurizer(object):
         )
         return chain_perm_features
 
+    def get_renamed_atom_names(self) -> np.ndarray:
+        """
+        Rename the atom names of ligands to avioid information leakage.
+
+        Returns:
+            np.ndarray: A numpy array of renamed atom names.
+        """
+        res_starts = get_residue_starts(
+            self.cropped_atom_array, add_exclusive_stop=True
+        )
+        new_atom_names = self.cropped_atom_array.atom_name.copy()
+        for start, stop in zip(res_starts[:-1], res_starts[1:]):
+            res_mol_type = self.cropped_atom_array.mol_type[start]
+            if res_mol_type != "ligand":
+                continue
+
+            elem_count = defaultdict(int)
+            new_res_atom_names = []
+            for elem in self.cropped_atom_array.element[start:stop]:
+                elem_count[elem] += 1
+                new_res_atom_names.append(f"{elem.upper()}{elem_count[elem]}")
+            new_atom_names[start:stop] = new_res_atom_names
+        return new_atom_names
+
     def get_reference_features(self) -> dict[str, torch.Tensor]:
         """
         Ref: AlphaFold3 SI Chapter 2.8
@@ -384,7 +437,10 @@ class Featurizer(object):
             self.cropped_atom_array.ref_charge.astype(np.int64)
         )
 
-        atom_names = self.cropped_atom_array.atom_name
+        if self.lig_atom_rename:
+            atom_names = self.get_renamed_atom_names()
+        else:
+            atom_names = self.cropped_atom_array.atom_name
 
         ref_features["ref_atom_name_chars"] = Featurizer.ref_atom_name_chars_encoded(
             atom_names
@@ -431,7 +487,7 @@ class Featurizer(object):
         """
         Ref: AlphaFold3 SI Chapter 2.8
         A 2D matrix indicating if there is a bond between any atom in token i and token j,
-        restricted to polymer-ligand and ligand-ligand bonds shorter than 2.4 Å.
+        restricted to just polymer-ligand and ligand-ligand bonds and bonds less than 2.4 Å during training.
         The size of bond feature is [N_token, N_token].
         Returns:
             Dict[str, torch.Tensor]: A dict of bond features.
@@ -458,6 +514,7 @@ class Featurizer(object):
         ) & (ref_space_uid[bond_atom_i] != ref_space_uid[bond_atom_j])
 
         kept_mask = ~(std_std_bond_mask | std_unstd_bond_mask | inter_unstd_bond_mask)
+        atom_idx_to_token_idx = self._get_atom_to_token_idx()
         if self.include_discont_poly_poly_bonds:
             # include discontinuous polymer-polymer bonds
             res_id_i = self.cropped_atom_array.res_id[bond_atom_i]
@@ -470,7 +527,6 @@ class Featurizer(object):
         kept_bonds = bond_array[kept_mask]
 
         # -1 means the atom is not in any token
-        atom_idx_to_token_idx = self._get_atom_to_token_idx()
         assert np.all(atom_idx_to_token_idx >= 0), "Some atoms are not in any token"
         num_tokens = len(self.cropped_token_array)
         token_adj_matrix = np.zeros((num_tokens, num_tokens), dtype=int)
@@ -670,8 +726,7 @@ class Featurizer(object):
         Build parent-residue predecessor/successor indices from polymer bonds.
 
         The graph is defined over the residue-level token array. Real inter-residue
-        backbone bonds are used first whenever a bond graph is available. A strict
-        same-chain, adjacent-res_id fallback fills missing adjacent edges.
+        backbone bonds are used first whenever a bond graph is available. A same-chain, adjacent-res_id fallback fills missing adjacent edges.
         """
         n_residue_tokens = len(self.cropped_token_array)
         prev_parent = np.full(n_residue_tokens, -1, dtype=np.int64)
@@ -724,6 +779,9 @@ class Featurizer(object):
                 next_parent[first_parent] = second_parent
                 prev_parent[second_parent] = first_parent
                 graph_edges.add((int(first_parent), int(second_parent)))
+
+        if not self.use_res_id_polymer_fallback:
+            return prev_parent, next_parent
 
         for parent_idx in range(n_residue_tokens - 1):
             next_idx = parent_idx + 1
@@ -854,10 +912,13 @@ class Featurizer(object):
             self.cropped_atom_array.modified_res_mask.astype(np.int64)
         )
 
-        lig_polymer_bonds = get_ligand_polymer_bond_mask(self.cropped_atom_array)
+        if self.include_all_bonds_in_loss_mask:
+            supervised_bonds = self.cropped_atom_array.bonds.as_array()
+        else:
+            supervised_bonds = get_ligand_polymer_bond_mask(self.cropped_atom_array)
         num_atoms = len(self.cropped_atom_array)
         bond_mask_mat = np.zeros((num_atoms, num_atoms))
-        for i, j, _ in lig_polymer_bonds:
+        for i, j, _ in supervised_bonds:
             bond_mask_mat[i, j] = 1
             bond_mask_mat[j, i] = 1
         mask_features["bond_mask"] = torch.Tensor(
@@ -931,3 +992,157 @@ class Featurizer(object):
             token.has_frame = frame[0]
             token.frame_atom_index = list(frame[1])
         return structural_token_array
+
+    def get_labels(self) -> dict[str, torch.Tensor]:
+        """
+        Get the input labels required for the training phase.
+
+        Returns:
+            Dict[str, torch.Tensor]: a dict of labels.
+        """
+
+        labels = {}
+
+        if self.label_coordinate is None:
+            labels["coordinate"] = torch.as_tensor(
+                self.cropped_atom_array.coord, dtype=torch.float32
+            )
+            labels["coordinate_mask"] = torch.from_numpy(
+                self.cropped_atom_array.is_resolved.astype(np.int64)
+            )
+        else:
+            labels["coordinate"] = torch.as_tensor(
+                self.label_coordinate, dtype=torch.float32
+            ).clone()
+            labels["coordinate_mask"] = torch.as_tensor(
+                self.label_coordinate_mask, dtype=torch.int64
+            ).clone()
+        return labels
+
+    def get_atom_permutation_list(
+        self,
+    ) -> list[list[int]]:
+        """
+        Generate info of permutations.
+
+        Returns:
+            List[List[int]]: a list of atom permutations.
+        """
+        atom_perm_list = []
+        for i in self.cropped_atom_array.res_perm:
+            # Decode list[str] -> list[list[int]]
+            atom_perm_list.append([int(j) for j in i.split("_")])
+
+        # Atoms connected to different residue are fixed.
+        # Bonds array: [[atom_idx_i, atom_idx_j, bond_type]]
+        bond_array = self.cropped_atom_array.bonds.as_array()
+        idx_i = bond_array[:, 0]
+        idx_j = bond_array[:, 1]
+        diff_mask = (
+            self.cropped_atom_array.ref_space_uid[idx_i]
+            != self.cropped_atom_array.ref_space_uid[idx_j]
+        )
+        inter_residue_bonds = bond_array[diff_mask]
+        fixed_atom_mask = np.isin(
+            np.arange(len(self.cropped_atom_array)),
+            np.unique(inter_residue_bonds[:, :2]),
+        )
+
+        # Get fixed atom permutation for each residue.
+        fixed_atom_perm_list = []
+        res_starts = get_residue_starts(
+            self.cropped_atom_array, add_exclusive_stop=True
+        )
+        for r_start, r_stop in zip(res_starts[:-1], res_starts[1:]):
+            atom_res_perm = np.array(
+                atom_perm_list[r_start:r_stop]
+            )  # [N_res_atoms, N_res_perm]
+            res_fixed_atom_mask = fixed_atom_mask[r_start:r_stop]
+
+            if np.sum(res_fixed_atom_mask) == 0:
+                # If all atoms in the residue are not fixed, e.g. ions
+                fixed_atom_perm_list.extend(atom_res_perm.tolist())
+                continue
+
+            # Create a [N_res_atoms, N_res_perm] template of indices
+            n_res_atoms, n_perm = atom_res_perm.shape
+            indices_template = (
+                atom_res_perm[:, 0].reshape(n_res_atoms, 1).repeat(n_perm, axis=1)
+            )
+
+            # Identify the column where the positions of the fixed atoms remain unchanged
+            fixed_atom_perm = atom_res_perm[
+                res_fixed_atom_mask
+            ]  # [N_fixed_res_atoms, N_res_perm]
+            fixed_indices_template = indices_template[
+                res_fixed_atom_mask
+            ]  # [N_fixed_res_atoms, N_res_perm]
+            unchanged_columns_mask = np.all(
+                fixed_atom_perm == fixed_indices_template, axis=0
+            )
+
+            # Remove the columns related to the position changes of fixed atoms.
+            fixed_atom_res_perm = atom_res_perm[:, unchanged_columns_mask]
+            fixed_atom_perm_list.extend(fixed_atom_res_perm.tolist())
+        return fixed_atom_perm_list
+
+    @staticmethod
+    def get_gt_full_complex_features(
+        atom_array: AtomArray,
+        cropped_atom_array: AtomArray = None,
+        get_cropped_asym_only: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        """Get full ground truth complex features.
+        It is used for multi-chain permutation alignment.
+
+        Args:
+            atom_array (AtomArray): all atoms in the complex.
+            cropped_atom_array (AtomArray, optional): cropped atoms. Defaults to None.
+            get_cropped_asym_only (bool, optional): Defaults to True.
+                - If true, a chain is returned only if its asym_id (mol_id) appears in the
+                cropped_atom_array. It should be a favored setting for the spatial cropping.
+                - If false, a chain is returned if its entity_id (entity_mol_id) appears in
+                the cropped_atom_array.
+
+        Returns:
+            Dict[str, torch.Tensor]: a dictionary containing
+                coordinate, coordinate_mask, etc.
+        """
+        gt_features = {}
+
+        if cropped_atom_array is not None:
+            # Get the cropped part of gt entities
+            entity_atom_set = set(
+                zip(
+                    cropped_atom_array.entity_mol_id,
+                    cropped_atom_array.mol_atom_index,
+                )
+            )
+            mask = [
+                (entity, atom) in entity_atom_set
+                for (entity, atom) in zip(
+                    atom_array.entity_mol_id, atom_array.mol_atom_index
+                )
+            ]
+
+            if get_cropped_asym_only:
+                # Restrict to asym chains appeared in cropped_atom_array
+                asyms = np.unique(cropped_atom_array.mol_id)
+                mask = mask * np.isin(atom_array.mol_id, asyms)
+            atom_array = atom_array[mask]
+
+        gt_features["coordinate"] = torch.Tensor(atom_array.coord)
+        gt_features["coordinate_mask"] = torch.from_numpy(
+            atom_array.is_resolved.astype(np.int64)
+        )
+        gt_features["entity_mol_id"] = torch.from_numpy(
+            atom_array.entity_mol_id.astype(np.int64)
+        )
+        gt_features["mol_id"] = torch.from_numpy(atom_array.mol_id.astype(np.int64))
+        gt_features["mol_atom_index"] = torch.from_numpy(
+            atom_array.mol_atom_index.astype(np.int64)
+        )
+        gt_features["pae_rep_atom_mask"] = torch.from_numpy(
+            atom_array.centre_atom_mask.astype(np.int64)
+        )
+        return gt_features, atom_array

@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Aureka AI Research
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -67,7 +68,7 @@ def test_discover_inference_jsons_is_sorted_and_excludes_generated_files(tmp_pat
 
 
 def test_input_collection_rejects_cross_file_output_collisions(tmp_path):
-    from runner.batch_inference import _validate_input_collection
+    from runner.batch_inference import _load_input_collection
 
     first = tmp_path / "first.json"
     second = tmp_path / "second.json"
@@ -75,7 +76,11 @@ def test_input_collection_rejects_cross_file_output_collisions(tmp_path):
     second.write_text('[{"name": "same"}]', encoding="utf-8")
 
     with pytest.raises(ValueError, match="outputs would collide"):
-        _validate_input_collection([str(first), str(second)])
+        _load_input_collection([str(first), str(second)])
+
+
+def _fail_runner(_configs):
+    pytest.fail("invalid input must not initialize the model")
 
 
 def test_inference_jsons_rejects_bad_input_before_runner_initialization(
@@ -83,14 +88,11 @@ def test_inference_jsons_rejects_bad_input_before_runner_initialization(
 ):
     from runner import batch_inference
 
-    monkeypatch.setattr(
-        batch_inference,
-        "get_default_runner",
-        lambda **_kwargs: pytest.fail("invalid input must not initialize the model"),
-    )
+    monkeypatch.setattr(batch_inference, "InferenceRunner", _fail_runner)
+    configs = SimpleNamespace(dump_dir=str(tmp_path / "out"))
 
     with pytest.raises(RuntimeError, match="Can not read input"):
-        batch_inference.inference_jsons(str(tmp_path / "missing.json"))
+        batch_inference.inference_jsons(str(tmp_path / "missing.json"), configs)
 
 
 def test_inference_jsons_rejects_output_collision_before_runner_initialization(
@@ -102,39 +104,70 @@ def test_inference_jsons_rejects_output_collision_before_runner_initialization(
     second = tmp_path / "second.json"
     first.write_text('[{"name": "same"}]', encoding="utf-8")
     second.write_text('[{"name": "same"}]', encoding="utf-8")
-    monkeypatch.setattr(
-        batch_inference,
-        "get_default_runner",
-        lambda **_kwargs: pytest.fail("invalid input must not initialize the model"),
-    )
+    monkeypatch.setattr(batch_inference, "InferenceRunner", _fail_runner)
+    configs = SimpleNamespace(dump_dir=str(tmp_path / "out"))
 
     with pytest.raises(ValueError, match="outputs would collide"):
-        batch_inference.inference_jsons(str(tmp_path))
+        batch_inference.inference_jsons(str(tmp_path), configs)
 
 
-def test_load_inference_jobs_validates_before_featurization(tmp_path, monkeypatch):
+def test_inference_jsons_prepares_and_predicts_only_this_ranks_jobs(
+    tmp_path, monkeypatch
+):
+    from runner import batch_inference
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / "a.json").write_text('[{"name": "a1"}, {"name": "a2"}]')
+    (inputs / "b.json").write_text('[{"name": "b1"}]')
+    prepared, predicted = [], []
+
+    def preprocess(path, **_kwargs):
+        prepared.extend(job["name"] for job in json.loads(Path(path).read_text()))
+        return path
+
+    class Runner:
+        def __init__(self, configs):
+            pass
+
+        def run_jobs(self, jobs):
+            predicted.extend(job["name"] for job in jobs)
+
+    monkeypatch.setattr(batch_inference, "preprocess_input", preprocess)
+    monkeypatch.setattr(batch_inference, "InferenceRunner", Runner)
+    monkeypatch.setattr(batch_inference.DIST_WRAPPER, "rank", 1)
+    monkeypatch.setattr(batch_inference.DIST_WRAPPER, "world_size", 2)
+    configs = SimpleNamespace(
+        dump_dir=str(tmp_path / "out"),
+        use_msa=False,
+        use_template=False,
+        use_rna_msa=False,
+    )
+
+    batch_inference.inference_jsons(str(inputs), configs)
+
+    assert prepared == predicted == ["a2"]
+
+
+def test_load_inference_jobs_validates_before_featurization(tmp_path):
     from runner import inference
 
     path = tmp_path / "input.json"
     path.write_text(json.dumps([{"name": "job", "modelSeeds": [7]}]))
-    monkeypatch.setattr(inference.dist, "is_available", lambda: False)
 
-    assert inference._load_inference_jobs_synchronized(str(path)) == [
+    assert inference.load_inference_jobs(str(path)) == [
         {"name": "job", "modelSeeds": [7]}
     ]
 
 
-def test_load_inference_jobs_reports_missing_name_without_secondary_error(
-    tmp_path, monkeypatch
-):
+def test_load_inference_jobs_reports_missing_name(tmp_path):
     from runner import inference
 
     path = tmp_path / "input.json"
     path.write_text("[{}]", encoding="utf-8")
-    monkeypatch.setattr(inference.dist, "is_available", lambda: False)
 
     with pytest.raises(ValueError, match="must be a non-empty string"):
-        inference._load_inference_jobs_synchronized(str(path))
+        inference.load_inference_jobs(str(path))
 
 
 def test_preprocess_skips_msa_conversion_when_msa_is_disabled(tmp_path, monkeypatch):

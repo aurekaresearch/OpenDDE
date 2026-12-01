@@ -424,39 +424,6 @@ def move_final_dim_to_dim(x: torch.Tensor, dim: int) -> torch.Tensor:
     return x.permute(new_order)
 
 
-def simple_merge_dict_list(dict_list: list[dict]) -> dict:
-    """
-    Merge a list of dictionaries into a single dictionary.
-
-    Args:
-        dict_list (list[dict]): List of dictionaries to merge.
-
-    Returns:
-        dict: Merged dictionary where values are concatenated arrays.
-    """
-    merged_dict: dict[Any, list[np.ndarray]] = {}
-
-    def add(key, value):
-        merged_dict.setdefault(key, [])
-        if isinstance(value, (float, int)):
-            value = np.array([value])
-        elif isinstance(value, torch.Tensor):
-            if value.dim() == 0:
-                value = np.array([value.item()])
-            else:
-                value = value.detach().cpu().numpy()
-        elif isinstance(value, np.ndarray):
-            pass
-        else:
-            raise ValueError(f"Unsupported type for metric data: {type(value)}")
-        merged_dict[key].append(value)
-
-    for x in dict_list:
-        for k, v in x.items():
-            add(k, v)
-    return {k: np.concatenate(v) for k, v in merged_dict.items()}
-
-
 def dict_map(fn: Callable, dic: dict[str, Any], leaf_type: type) -> dict[str, Any]:
     new_dict = {}
     for k, v in dic.items():

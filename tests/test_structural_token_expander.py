@@ -8,6 +8,15 @@ from opendde.data.tokenizer import STRUCTURAL_TOKEN_ROLES
 from opendde.model.modules.structural_tokens import StructuralTokenExpander
 
 
+def test_default_initialization_breaks_structural_role_symmetry():
+    torch.manual_seed(0)
+    expander = StructuralTokenExpander(c_s=4, c_z=3, c_s_inputs=5)
+
+    assert torch.count_nonzero(expander.single_role_embedding.weight) > 0
+    assert torch.count_nonzero(expander.single_input_role_embedding.weight) > 0
+    assert torch.count_nonzero(expander.role_pair_type_embedding.weight) > 0
+
+
 def test_structural_pair_features_distinguish_twin_and_backbone_direction():
     expander = StructuralTokenExpander(c_s=4, c_z=3, c_s_inputs=5)
     role = torch.tensor(

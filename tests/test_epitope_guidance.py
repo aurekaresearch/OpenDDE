@@ -4,6 +4,7 @@ System: an antigen slab (two layers of a 3 A grid, chain 0, fixed) and an antibo
 moving) whose lowest layer is the paratope. Six epitope residues of three atoms each sit on the slab.
 """
 
+import dataclasses
 import math
 import os
 
@@ -13,7 +14,9 @@ import torch
 DEV = "cuda" if os.environ.get("EPI_TEST_DEVICE") == "cuda" else "cpu"
 
 from opendde.tfg import epitope_guidance as eg
-from opendde.tfg import rigid_contact as rc
+from opendde.tfg import rigid_core
+from opendde.tfg.config import RigidConfig, TFGConfig
+from opendde.tfg.rigid_plan import RigidPlan, x0_step_active
 
 CARBON = 6
 
@@ -81,20 +84,34 @@ def build(height=20.0, samples=1, k=2, seed=0, rotate=False, layers=3, para_laye
     return x.to(DEV), {key: v.to(DEV) for key, v in feats.items()}, n_fixed
 
 
+def rsum_of(x, feats):
+    setup = eg._setup(x, feats)
+    return setup["ra"][:, None] + setup["rb"][None, :]
+
+
 def severe(x, feats):
     fixed_ids, moving_ids, *_ = eg.groups(x, feats)
-    rsum = eg._radii(x, feats, moving_ids, fixed_ids)
     d = torch.cdist(
         x[:, moving_ids], x[:, fixed_ids], compute_mode="donot_use_mm_for_euclid_dist"
     )
-    return (d < 0.75 * rsum).flatten(1).any(-1)
+    return (d < 0.75 * rsum_of(x, feats)).flatten(1).any(-1)
+
+
+def residue_distances(moving, fixed, epi_local, para_local):
+    return rigid_core.GroupMinTerm(fixed, epi_local, para_local, 1).distances(moving)
+
+
+def contact_energy_and_gradient(moving, fixed, epi_local, para_local, k):
+    """The epitope term's energy 0.5 * sum relu(d - TARGET)^2, its gradient and d."""
+    vsum, grad, d = rigid_core.GroupMinTerm(
+        fixed, epi_local, para_local, k
+    ).energy_grad(moving)
+    return 0.5 * vsum, grad, d
 
 
 def reached(x, feats):
     fixed_ids, moving_ids, epi_local, valid, para_local, k = eg.groups(x, feats)
-    d, *_ = eg.residue_distances(
-        x[:, moving_ids], x[:, fixed_ids], epi_local, valid, para_local
-    )
+    d, *_ = residue_distances(x[:, moving_ids], x[:, fixed_ids], epi_local, para_local)
     return eg.reached_count(d), k
 
 
@@ -103,8 +120,8 @@ def test_gradient_matches_finite_differences():
     x = x.double()
     fixed_ids, moving_ids, epi_local, valid, para_local, k = eg.groups(x, feats)
     fixed, moving = x[:, fixed_ids], x[:, moving_ids].clone()
-    energy, grad, _ = eg.contact_energy_and_gradient(
-        moving, fixed, epi_local, valid, para_local, k
+    energy, grad, _ = contact_energy_and_gradient(
+        moving, fixed, epi_local, para_local, k
     )
     assert float(energy) > 0
     eps = 1e-5
@@ -114,12 +131,8 @@ def test_gradient_matches_finite_differences():
             plus, minus = moving.clone(), moving.clone()
             plus[0, atom, axis] += eps
             minus[0, atom, axis] -= eps
-            e1 = eg.contact_energy_and_gradient(
-                plus, fixed, epi_local, valid, para_local, k
-            )[0]
-            e2 = eg.contact_energy_and_gradient(
-                minus, fixed, epi_local, valid, para_local, k
-            )[0]
+            e1 = contact_energy_and_gradient(plus, fixed, epi_local, para_local, k)[0]
+            e2 = contact_energy_and_gradient(minus, fixed, epi_local, para_local, k)[0]
             numeric = float(e1 - e2) / (2 * eps)
             assert numeric == pytest.approx(
                 float(grad[0, atom, axis]), abs=1e-6, rel=1e-4
@@ -137,19 +150,17 @@ def test_forces_from_residues_sharing_a_paratope_atom_add_up():
     moving[0, target] = fixed[0, epi_local[0, 0]] + torch.tensor(
         [0.0, 0.0, 6.0], device=x.device
     )
-    d, a_slot, p_slot, _ = eg.residue_distances(
-        moving, fixed, epi_local, valid, para_local
-    )
-    energy, grad, _ = eg.contact_energy_and_gradient(
-        moving, fixed, epi_local, valid, para_local, 6
+    d, a_slot, p_slot = residue_distances(moving, fixed, epi_local, para_local)
+    energy, grad, _ = contact_energy_and_gradient(
+        moving, fixed, epi_local, para_local, 6
     )
     shared = (para_local[p_slot[0]] == target).sum().item()
     assert shared >= 2, (
         "the test geometry must make one atom the nearest paratope atom of two residues"
     )
-    single = eg.contact_energy_and_gradient(
-        moving, fixed, epi_local[:1], valid[:1], para_local, 1
-    )[1][0, target]
+    single = contact_energy_and_gradient(moving, fixed, epi_local[:1], para_local, 1)[
+        1
+    ][0, target]
     assert float(grad[0, target].norm()) > float(single.norm()) * 1.5
 
 
@@ -188,11 +199,11 @@ def test_extreme_k_values_run_and_never_worsen_the_energy(k):
     x, feats, _ = build(height=25.0, k=k)
     out = eg.refine_epitope(eg.search_epitope(x, feats), feats, iterations=60)
     fixed_ids, moving_ids, epi_local, valid, para_local, kk = eg.groups(x, feats)
-    e0 = eg.contact_energy_and_gradient(
-        x[:, moving_ids], x[:, fixed_ids], epi_local, valid, para_local, kk
+    e0 = contact_energy_and_gradient(
+        x[:, moving_ids], x[:, fixed_ids], epi_local, para_local, kk
     )[0]
-    e1 = eg.contact_energy_and_gradient(
-        out[:, moving_ids], out[:, fixed_ids], epi_local, valid, para_local, kk
+    e1 = contact_energy_and_gradient(
+        out[:, moving_ids], out[:, fixed_ids], epi_local, para_local, kk
     )[0]
     assert float(e1) <= float(e0) + 1e-6
     assert not bool(severe(out, feats).any())
@@ -372,17 +383,26 @@ def test_the_full_search_never_changes_the_distances_inside_the_moving_group():
 def test_the_search_objective_weights_the_clash_term_by_ten():
     """The search objective is 0.5 * contact + 10 * clash. Check the coefficients on a system with a known overlap."""
     x, feats, _ = build(height=2.0, k=2)
-    fixed_ids, moving_ids, epi_local, valid, para_local, k = eg.groups(x, feats)
-    fixed, moving = x[:, fixed_ids], x[:, moving_ids]
-    rsum = eg._radii(x, feats, moving_ids, fixed_ids)
-    energy, _ = eg.candidate_energy(
-        moving, fixed, rsum, epi_local, valid, para_local, k
+    setup = eg._setup(x, feats)
+    term = eg._term(setup, accelerated=False)
+    moving, fixed = setup["moving"], setup["fixed"]
+    out = rigid_core.search(
+        moving,
+        setup["ra"],
+        fixed,
+        setup["rb"],
+        term,
+        None,
+        0,
+        torch.zeros(1, dtype=torch.bool, device=x.device),
     )
-    d, *_ = eg.residue_distances(moving, fixed, epi_local, valid, para_local)
-    contact = eg.contact_terms(d, k)[0]
-    clash = rc.clash_terms(moving, fixed, rsum, eg.OVERLAP_FRACTION)[0]
+    d = torch.cdist(moving, fixed, compute_mode="donot_use_mm_for_euclid_dist")
+    clash = torch.relu(0.85 * rsum_of(x, feats) - d).square().sum()
+    contact = rigid_core.group_contact_terms(term.distances(moving)[0], setup["k"])[0]
     assert float(clash) > 0, "the geometry must overlap for this test to mean anything"
-    assert float(energy) == pytest.approx(float(contact + 10.0 * clash), rel=1e-5)
+    assert float(out["entry_energy"]) == pytest.approx(
+        float(contact + 10.0 * clash), rel=1e-5
+    )
 
 
 def test_only_float32_and_finite_coordinates_are_accepted():
@@ -419,15 +439,14 @@ def test_ties_between_epitope_residues_are_broken_by_row_order_only():
     """Two residues at the same distance: the tensor code breaks the tie by row order, and the parser makes that order canonical."""
     fixed = torch.tensor([[[6.0, 0, 0], [-6.0, 0, 0]]])
     moving = torch.tensor([[[0.0, 0, 0]]])
-    valid = torch.tensor([[True], [True]])
-    d, *_ = eg.residue_distances(
-        moving, fixed, torch.tensor([[0], [1]]), valid, torch.tensor([0])
+    d, *_ = residue_distances(
+        moving, fixed, torch.tensor([[0], [1]]), torch.tensor([0])
     )
-    a = eg.contact_terms(d, 1)
-    d2, *_ = eg.residue_distances(
-        moving, fixed, torch.tensor([[1], [0]]), valid, torch.tensor([0])
+    a = rigid_core.group_contact_terms(d, 1)
+    d2, *_ = residue_distances(
+        moving, fixed, torch.tensor([[1], [0]]), torch.tensor([0])
     )
-    b = eg.contact_terms(d2, 1)
+    b = rigid_core.group_contact_terms(d2, 1)
     assert (
         float(a[0]) == float(b[0]) and int(a[2][0, 0]) == 0 and int(b[2][0, 0]) == 0
     )  # the FIRST ROW wins in both orders
@@ -458,70 +477,35 @@ def test_alignment_of_a_batch_in_which_only_some_rows_are_close_to_the_x_axis():
         )
 
 
-def _with_env(env, fn):
-    old = {k: os.environ.get(k) for k in env}
-    try:
-        for k, v in env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        return fn()
-    finally:
-        for k, v in old.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+# The early pass at steps 100, 110, ..., 150 with rigid guidance forced on.
+X0_SCHEDULE = RigidConfig(contact="on", early_start=100, early_every=10, early_last=150)
+
+
+def guide_x0(x, feats, step_i, rigid):
+    """The early pass of the rigid-body guidance of a 200-step run at step_i."""
+    plan = RigidPlan.build(feats, TFGConfig(enable=True, rigid=rigid), x.shape[-2], 200)
+    return plan.early(x, step_i)
 
 
 def test_x0_hook_is_off_unless_scheduled_and_outside_its_window():
     x, feats, _ = build(height=25.0, k=2)
-    on = {"OPENDDE_RIGID_CONTACT": "on"}
-    assert (
-        _with_env(
-            on | {"OPENDDE_RIGID_X0_START": "off"}, lambda: eg.guide_x0(x, feats, 100)
-        )
-        is x
-    )  # turned off
-    env = on | {
-        "OPENDDE_RIGID_X0_START": "100",
-        "OPENDDE_RIGID_X0_EVERY": "10",
-        "OPENDDE_RIGID_X0_LAST": "150",
-    }
-    assert (
-        _with_env(env, lambda: eg.guide_x0(x, feats, 105)) is x
-    )  # not a scheduled step
-    assert _with_env(env, lambda: eg.guide_x0(x, feats, 160)) is x  # after LAST
-    assert _with_env(env, lambda: eg.guide_x0(x, feats, 90)) is x  # before START
-    assert (
-        _with_env(
-            env | {"OPENDDE_RIGID_CONTACT": "control"},
-            lambda: eg.guide_x0(x, feats, 100),
-        )
-        is x
-    )  # only in mode 'on'
-    assert (
-        _with_env({"OPENDDE_RIGID_X0_START": "off"}, lambda: eg.x0_step_active(100))
-        is False
-    )
-    assert (
-        _with_env(env, lambda: eg.x0_step_active(120)) is True
-        and _with_env(env, lambda: eg.x0_step_active(150)) is True
-    )
+    off = RigidConfig(contact="on", early_pass=False)
+    assert guide_x0(x, feats, 100, off) is x  # turned off
+    assert guide_x0(x, feats, 105, X0_SCHEDULE) is x  # not a scheduled step
+    assert guide_x0(x, feats, 160, X0_SCHEDULE) is x  # after LAST
+    assert guide_x0(x, feats, 90, X0_SCHEDULE) is x  # before START
+    control = dataclasses.replace(X0_SCHEDULE, contact="control")
+    with pytest.raises(ValueError, match="only by rigid-body guidance"):
+        guide_x0(x, feats, 100, control)  # an epitope request needs mode 'on'
+    assert x0_step_active(100, off) is False
+    assert x0_step_active(120, X0_SCHEDULE) and x0_step_active(150, X0_SCHEDULE)
 
 
 def test_x0_hook_moves_the_antibody_group_rigidly_into_contact():
     x, feats, _ = build(height=25.0, k=2, samples=2)
     before, k = reached(x, feats)
     assert int(before.max()) == 0
-    env = {
-        "OPENDDE_RIGID_CONTACT": "on",
-        "OPENDDE_RIGID_X0_START": "100",
-        "OPENDDE_RIGID_X0_EVERY": "10",
-        "OPENDDE_RIGID_X0_LAST": "150",
-    }
-    out = _with_env(env, lambda: eg.guide_x0(x, feats, 110))
+    out = guide_x0(x, feats, 110, X0_SCHEDULE)
     after, _ = reached(out, feats)
     assert bool((after >= k).all())
     assert not bool(severe(out, feats).any())
@@ -601,19 +585,13 @@ def test_x0_hook_nudges_a_sample_that_misses_the_request_by_a_little_instead_of_
     x, feats, _ = build(height=5.6, k=3)
     before, k = reached(x, feats)
     assert int(before) < k, (int(before), k)
-    env = {
-        "OPENDDE_RIGID_CONTACT": "on",
-        "OPENDDE_RIGID_X0_START": "100",
-        "OPENDDE_RIGID_X0_EVERY": "10",
-        "OPENDDE_RIGID_X0_LAST": "150",
-    }
-    out = _with_env(env, lambda: eg.guide_x0(x, feats, 110))
+    out = guide_x0(x, feats, 110, X0_SCHEDULE)
     mov = feats["user_rigid_movable_atom"]
     moved = float((out[0, mov] - x[0, mov]).norm(dim=-1).mean())
     assert int(reached(out, feats)[0]) >= k
     assert moved < 3.0, moved  # a nudge, not a re-placement
     far, ffeats, _ = build(height=25.0, k=3)
-    out = _with_env(env, lambda: eg.guide_x0(far, ffeats, 110))
+    out = guide_x0(far, ffeats, 110, X0_SCHEDULE)
     assert (
         int(reached(out, ffeats)[0]) >= k
     )  # a sample that is far away still gets the coarse placement

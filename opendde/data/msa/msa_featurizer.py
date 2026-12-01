@@ -22,6 +22,7 @@ from opendde.data.msa.msa_utils import (
     MSAPairingEngine,
     MutableFeatureDict,
     RawMsa,
+    ensure_ends_with_newline,
     map_to_standard,
 )
 from opendde.utils.logger import get_logger
@@ -270,26 +271,6 @@ class MSAFeat:
             "prot_unpair_num_alignments": self.prot_unpaired_num_alignments,
             "rna_unpair_num_alignments": self.rna_unpaired_num_alignments,
         }
-
-
-def ensure_ends_with_newline(s: Optional[str]) -> Optional[str]:
-    """
-    Ensure the given string ends with a newline character.
-
-    If the string is non-empty and does not already end with '\\n',
-    append '\\n'. Empty strings are returned unchanged.
-
-    Args:
-        s (str): Input string.
-
-    Returns:
-        str: The input string guaranteed to end with '\\n' when non-empty.
-    """
-    if not s:
-        return s
-    if not s.endswith("\n"):
-        s += "\n"
-    return s
 
 
 class InferenceMSAFeaturizer:

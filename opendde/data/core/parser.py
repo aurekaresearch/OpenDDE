@@ -53,6 +53,7 @@ from opendde.data.tools.rewrite_biotite import _parse_inter_residue_bonds, conca
 from opendde.data.utils import (
     get_inter_residue_bonds,
     map_annotations_to_atom_indices,
+    mse_to_met,
 )
 from opendde.utils.logger import get_logger
 
@@ -353,38 +354,6 @@ class MMCIFParser:
 
         return {i: t for i, t in zip(entity_poly.entity_id, entity_poly.type)}
 
-    @functools.cached_property
-    def entity_infos(self) -> dict:
-        """
-        Retrieves information about entities from the category table "entity".
-
-        Returns:
-            dict: A dictionary where each key is an entity ID and the value is another dictionary
-                  containing the following keys:
-                  - "type": The type of the entity.
-                  - "pdbx_description": A description of the entity.
-                  - "pdbx_number_of_molecules": The number of molecules for the entity.
-
-        If the "entity" category table is not found, an empty dictionary is returned.
-        """
-        entity = self.get_category_table("entity")
-        if entity is None:
-            return {}
-        else:
-            return {
-                _id: {
-                    "type": _type,
-                    "pdbx_description": _pdbx_description.strip(),
-                    "pdbx_number_of_molecules": _pdbx_number_of_molecules,
-                }
-                for _id, _type, _pdbx_description, _pdbx_number_of_molecules in zip(
-                    entity.id,
-                    entity.type,
-                    entity.pdbx_description,
-                    entity.pdbx_number_of_molecules,
-                )
-            }
-
     @staticmethod
     def replace_auth_with_label(atom_array: AtomArray) -> AtomArray:
         """
@@ -429,7 +398,7 @@ class MMCIFParser:
         altloc: str = "local_largest",
         model: int = 1,
         bond_lenth_threshold: Union[float, None] = 2.4,
-    ) -> AtomArray:
+    ) -> Optional[AtomArray]:
         """
         Get an AtomArray created by bioassembly of MMCIF.
 
@@ -439,7 +408,8 @@ class MMCIFParser:
                               Default is 2.4 Angstroms.
 
         Returns:
-            AtomArray: Biotite AtomArray object created by bioassembly of MMCIF.
+            Optional[AtomArray]: Biotite AtomArray object created by bioassembly of
+                MMCIF, or None for a file with more than 1,000,000 atom_site rows.
         """
         use_author_fields = True
         extra_fields = ["label_asym_id", "label_entity_id", "auth_asym_id"]  # chain
@@ -463,7 +433,7 @@ class MMCIFParser:
             raise ValueError("The file does not contain atom_site category table")
 
         if atom_site.row_count > 1000_000:
-            raise ValueError("The file contains more than 1,000,000 atom_site rows")
+            return None
 
         biotite_version = version.parse(biotite.__version__)
         if biotite_version >= version.parse("1.2.0"):
@@ -527,11 +497,15 @@ class MMCIFParser:
             conn_bonds = _parse_inter_residue_bonds(
                 model_atom_site, block["struct_conn"]
             )
-            coord1 = atoms.coord[conn_bonds._bonds[:, 0]]
-            coord2 = atoms.coord[conn_bonds._bonds[:, 1]]
+            conn_bond_array = conn_bonds.as_array()
+            coord1 = atoms.coord[conn_bond_array[:, 0]]
+            coord2 = atoms.coord[conn_bond_array[:, 1]]
             dist = np.linalg.norm(coord1 - coord2, axis=1)
             if bond_lenth_threshold is not None:
-                conn_bonds._bonds = conn_bonds._bonds[dist < bond_lenth_threshold]
+                conn_bonds = struc.BondList(
+                    conn_bonds.get_atom_count(),
+                    conn_bond_array[dist < bond_lenth_threshold],
+                )
             bonds = bonds.merge(conn_bonds)
         atoms.bonds = bonds
 
@@ -639,25 +613,7 @@ class MMCIFParser:
             assembly.set_annotation("assembly_1", np.array(assembly_1_mask))
         return assembly
 
-    @staticmethod
-    def mse_to_met(atom_array: AtomArray) -> AtomArray:
-        """
-        Ref: AlphaFold3 SI chapter 2.1
-        MSE residues are converted to MET residues.
-
-        Args:
-            atom_array (AtomArray): Biotite AtomArray object.
-
-        Returns:
-            AtomArray: Biotite AtomArray object after converted MSE to MET.
-        """
-        mse = atom_array.res_name == "MSE"
-        se = mse & (atom_array.atom_name == "SE")
-        atom_array.atom_name[se] = "SD"
-        atom_array.element[se] = "S"
-        atom_array.res_name[mse] = "MET"
-        atom_array.hetero[mse] = False
-        return atom_array
+    mse_to_met = staticmethod(mse_to_met)
 
     @staticmethod
     def fix_arginine(atom_array: AtomArray) -> AtomArray:
@@ -805,8 +761,9 @@ class MMCIFParser:
             inter_bonds = ccd._connect_inter_residue(chain, res_starts)
 
             # skip std polymer bonds between residue with non-std polymer bonds
-            bond_mask = np.ones(len(inter_bonds._bonds), dtype=bool)
-            for b_idx, (atom_i, atom_j, b_type) in enumerate(inter_bonds._bonds):
+            inter_bond_array = inter_bonds.as_array()
+            bond_mask = np.ones(len(inter_bond_array), dtype=bool)
+            for b_idx, (atom_i, atom_j, b_type) in enumerate(inter_bond_array):
                 same_pos_i = annots_to_indices[
                     (entity_id, chain.res_id[atom_i], chain.atom_name[atom_i])
                 ]
@@ -840,7 +797,9 @@ class MMCIFParser:
                     # use ref chain bond count if no inter bond in atom_array.
                     central_bond_count[atom_key] = 1
 
-            inter_bonds._bonds = inter_bonds._bonds[bond_mask]
+            inter_bonds = struc.BondList(
+                inter_bonds.get_atom_count(), inter_bond_array[bond_mask]
+            )
             chain.bonds = chain.bonds.merge(inter_bonds)
 
             chain.hetero[:] = False
@@ -1062,7 +1021,7 @@ class MMCIFParser:
         """
         # build bond map for faster atom_array.bonds.get_bonds()
         bond_map = defaultdict(list)
-        for atom_i, atom_j, b_type in atom_array.bonds._bonds:
+        for atom_i, atom_j, b_type in atom_array.bonds.as_array():
             bond_map[atom_i].append(atom_j)
             bond_map[atom_j].append(atom_i)
         # used in build_ref_chain_with_atom_array() and make_new_residue()
@@ -1216,34 +1175,6 @@ class AddAtomArrayAnnot(object):
     The methods in this class are all designed to add annotations to an AtomArray
     without altering the information in the original AtomArray.
     """
-
-    @staticmethod
-    def add_token_annotations(
-        atom_array: AtomArray, entity_poly_type: dict[str, str]
-    ) -> AtomArray:
-        """
-        Add the standard token-level annotations in a fixed order.
-
-        Centralizes the annotation sequence shared by every parsing pipeline
-        so all call sites stay consistent.
-
-        Args:
-            atom_array (AtomArray): Biotite AtomArray object.
-            entity_poly_type (dict[str, str]): label_entity_id -> poly type.
-
-        Returns:
-            AtomArray: with mol_type, atom/centre/distogram/plddt masks,
-                canonical sequence resname, tokatom idx and modified-res mask.
-        """
-        atom_array = AddAtomArrayAnnot.add_token_mol_type(atom_array, entity_poly_type)
-        atom_array = AddAtomArrayAnnot.add_centre_atom_mask(atom_array)
-        atom_array = AddAtomArrayAnnot.add_atom_mol_type_mask(atom_array)
-        atom_array = AddAtomArrayAnnot.add_distogram_rep_atom_mask(atom_array)
-        atom_array = AddAtomArrayAnnot.add_plddt_m_rep_atom_mask(atom_array)
-        atom_array = AddAtomArrayAnnot.add_cano_seq_resname(atom_array)
-        atom_array = AddAtomArrayAnnot.add_tokatom_idx(atom_array)
-        atom_array = AddAtomArrayAnnot.add_modified_res_mask(atom_array)
-        return atom_array
 
     @staticmethod
     def add_token_mol_type(
@@ -1467,8 +1398,9 @@ class AddAtomArrayAnnot(object):
     def add_ref_space_uid(atom_array: AtomArray) -> AtomArray:
         """
         Ref: AlphaFold3 SI Chapter 2.8 Table 5
-        Numerical encoding of the chain id and residue index associated with this reference conformer.
-        Each (chain id, residue index) tuple is assigned an integer on first appearance.
+        Numerical encoding of the residue associated with each reference conformer.
+        Each source-contiguous residue block, including insertion-code boundaries,
+        is assigned an integer in first-appearance order.
 
         Args:
             atom_array (AtomArray): Biotite AtomArray object
@@ -1476,18 +1408,15 @@ class AddAtomArrayAnnot(object):
         Returns:
             AtomArray: Biotite AtomArray object with "ref_space_uid" annotation added.
         """
-        # [N_atom, 2]
-        chain_res_id = np.vstack((atom_array.asym_id_int, atom_array.res_id)).T
-        unique_id = np.unique(chain_res_id, axis=0)
-
-        mapping_dict = {}
-        for idx, chain_res_id_pair in enumerate(unique_id):
-            asym_id_int, res_id = chain_res_id_pair
-            mapping_dict[(asym_id_int, res_id)] = idx
-
-        ref_space_uid = [
-            mapping_dict[(asym_id_int, res_id)] for asym_id_int, res_id in chain_res_id
-        ]
+        residue_starts = get_residue_starts(
+            atom_array,
+            add_exclusive_stop=True,
+            extra_categories=("asym_id_int",),
+        )
+        ref_space_uid = np.repeat(
+            np.arange(len(residue_starts) - 1, dtype=np.int64),
+            np.diff(residue_starts),
+        )
         atom_array.set_annotation("ref_space_uid", ref_space_uid)
         return atom_array
 
@@ -1557,23 +1486,18 @@ class AddAtomArrayAnnot(object):
         Returns:
             BondList: Biotite BondList object (copy) with bonds between polymer chains removed
         """
-        bonds = atom_array.bonds.copy()
+        bond_array = atom_array.bonds.as_array()
         polymer_mask = np.isin(
             atom_array.label_entity_id, list(entity_poly_type.keys())
         )
-        i = bonds._bonds[:, 0]
-        j = bonds._bonds[:, 1]
+        i = bond_array[:, 0]
+        j = bond_array[:, 1]
         pp_bond_mask = polymer_mask[i] & polymer_mask[j]
         diff_chain_mask = atom_array.chain_id[i] != atom_array.chain_id[j]
         pp_bond_mask = pp_bond_mask & diff_chain_mask
-        bonds._bonds = bonds._bonds[~pp_bond_mask]
-
-        # post-process after modified bonds manually
-        # due to the extraction of bonds using a mask,
-        # the lower one of the two atom indices is still in the first
-        bonds._remove_redundant_bonds()
-        bonds._max_bonds_per_atom = bonds._get_max_bonds_per_atom()
-        return bonds
+        return struc.BondList(
+            atom_array.bonds.get_atom_count(), bond_array[~pp_bond_mask]
+        )
 
     @staticmethod
     def find_equiv_mol_and_assign_ids(

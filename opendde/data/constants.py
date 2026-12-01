@@ -67,7 +67,6 @@ mmcif_restype_1to3 = {
     # "X": "UNK",
 }
 
-mmcif_restype_3to1 = {v: k for k, v in mmcif_restype_1to3.items()}
 
 """
 vdw table from rdkit; indices match those of the ligand atom_types.
@@ -193,64 +192,6 @@ rdkit_vdws = [
     2.0,
     2.0,
     2.0,
-]
-
-
-"""
-atom37 vdw table. Orders match atom37 indices. Note: the vdw's for N and O are different from rdkit_van_der_waals in this file.
-We used the rdkit values for consistency.
-Ref to the OpenFold residue renaming utility.
-rdkit_van_der_waals_radius = {
-    "C": 1.7,
-    "N": 1.6,
-    "O": 1.55,
-    "S": 1.8,
-}
-
-atom37_vdw = [
-        rdkit_van_der_waals_radius[name[0]]
-        for name in residue_constants.atom_types
-    ]
-
-"""
-atom37_vdw = [
-    1.55,
-    1.7,
-    1.7,
-    1.7,
-    1.52,
-    1.7,
-    1.7,
-    1.7,
-    1.52,
-    1.52,
-    1.8,
-    1.7,
-    1.7,
-    1.7,
-    1.55,
-    1.55,
-    1.52,
-    1.52,
-    1.8,
-    1.7,
-    1.7,
-    1.7,
-    1.7,
-    1.55,
-    1.55,
-    1.55,
-    1.52,
-    1.52,
-    1.7,
-    1.55,
-    1.55,
-    1.52,
-    1.7,
-    1.7,
-    1.7,
-    1.55,
-    1.52,
 ]
 
 
@@ -1512,10 +1453,3 @@ IONS = {'XGP', 'Z4K', '147', 'B0D', 'G6D', 'RIB', 'AXR', 'SOG', 'NTF', 'SHB', 'R
         '49V', 'ZMR', 'TWJ', 'MAW', '5II', 'ZEE', 'KBG', 'EMP', 'GUZ', 'TUJ', 'RB5', 'GCB', '9KJ', 'MAG', 'Z2D', '6LA', '2M4',
         'GN4', 'MDA', 'TU4', 'Z2T', 'GL4', 'EBQ', 'NNG', '1SD', 'ANA', 'MXY', 'Z6H', 'GU0', 'GUP', 'SG6', 'NAG', '9VP', 'RIP',
         '3S6', 'KDR', 'R1P', '3J4', 'DFX', 'RGG'}  # fmt: skip
-
-
-# AlphaFold3 SI Tabel 15
-PBV2_COMMON_NATURAL_LIGANDS = {'UPG', 'CDP', 'DSG', 'APC', 'GSP', 'FAD', 'IPE', 'NAI', '2BA', 'PGA', 'A3P', 'PRP', 'NAD', 'PLG',
-                               'SFG', 'MFU', 'APR', 'GTP', 'PLP', 'UDP', 'SAH', 'ACP', 'GSH', 'CTP', 'AKG', 'F15', '5AD', 'BCN',
-                               'BDP', 'H4B', 'PHO', 'FMN', 'MTA', 'NGA', 'OGA', 'SLB', 'SIN', 'C5P', 'TPP', 'BGC', 'NCA', 'UD1',
-                               'ANP', 'DGL', 'FDA', 'URI', 'ADP', 'MTE', 'PJ8', 'ATP'}  # fmt: skip

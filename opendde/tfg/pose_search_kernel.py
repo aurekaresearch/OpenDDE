@@ -1,12 +1,15 @@
-"""Triton kernel for the candidate-pose search: clash partials of many rigid placements against a fixed cloud.
+"""Triton kernel for the candidate-pose search: clash partials of many rigid placements
+against a fixed cloud.
 
-For every (candidate pose, block of moving points) one program places the points in registers (x = R a + t), visits the
-27 grid cells around each point and writes five partial results: the sum of squared soft overlaps, the sum of soft
-overlaps, the number of pairs closer than the soft cutoff plus DELTA, the minimum of d - 0.75 (ra + rb) and the minimum
-of d - 0.85 (ra + rb). rigid_core.search reduces the partials, turns them into energy bounds with an explicit
-floating-point error window, and re-evaluates only the few candidates that can still win with the dense arithmetic.
-Per-pair arithmetic follows torch.cdist (squares rounded separately and added as (dx^2 + dz^2) + dy^2, IEEE sqrt); the
-kernel is launched with fused multiply-add disabled.
+For every (candidate pose, block of moving points) one program places the points in
+registers (x = R a + t), visits the 27 grid cells around each point and writes five
+partial results: the sum of squared soft overlaps, the sum of soft overlaps, the number
+of pairs closer than the soft cutoff plus DELTA, the minimum of d - 0.75 (ra + rb) and
+the minimum of d - 0.85 (ra + rb). rigid_core.search reduces the partials, turns them
+into energy bounds with an explicit floating-point error window, and re-evaluates only
+the few candidates that can still win with the dense arithmetic. Per-pair arithmetic
+follows torch.cdist (squares rounded separately and added as (dx^2 + dz^2) + dy^2, IEEE
+sqrt); the kernel is launched with fused multiply-add disabled.
 """
 
 import triton

@@ -26,7 +26,7 @@ import copy
 import functools
 from collections import defaultdict
 from itertools import chain, combinations
-from typing import List, Optional, Tuple
+from typing import Optional
 
 import numpy as np
 import torch
@@ -60,10 +60,6 @@ RDKIT_GEOMETRY_FEATURES = [
     "planar_improper_is_carbonyl",
 ]
 
-GEOMETRY_FEATURES = [
-    "interchain_bond_index",
-    "symmetric_chain_index",
-] + RDKIT_GEOMETRY_FEATURES
 METAL_ATOMIC_NUMBERS = frozenset(
     chain(
         (3, 4),  # Li, Be
@@ -637,116 +633,6 @@ def get_ccd_geometry_features(
         features = {feature_name: [] for feature_name in RDKIT_GEOMETRY_FEATURES}
 
     return features
-
-
-def update_features_by_perm(features: dict, perm: np.ndarray) -> dict:
-    """
-    Resolve feature conflicts caused by symmetric-atom permutations.
-
-    This function loosens or removes constraints that would otherwise over-constrain equivalent atoms.
-    """
-    # `perm` encodes atom permutations for symmetry-equivalent atoms.
-    # For simplicity, we divided symmetry-equivalent atoms into subgroups
-    # and then defensively relax constraints across each class.
-    groups = compute_equivalence_groups_from_permutations(perm.T.astype(int))
-    perm_groups = [g for g in groups if len(g) > 1]
-    eq_atoms = set().union(*perm_groups) if perm_groups else set()
-    # remove chiral index related to equivalent atoms
-    chiral_index = features["chiral_index"]
-    if len(chiral_index) > 0:
-        remove_centers = set(
-            [
-                c[3]
-                for c in chiral_index
-                if any([sum(i in g for i in c[:3]) > 1 for g in perm_groups])
-            ]
-        )
-        keep = [j for j, c in enumerate(chiral_index) if c[3] not in remove_centers]
-        features["chiral_index"] = [features["chiral_index"][j] for j in keep]
-        features["chiral_orientation"] = [
-            features["chiral_orientation"][j] for j in keep
-        ]
-
-    # update pairwise distance bound related to equivalent atoms
-    pairwise_distance_index = features["pairwise_distance_index"]
-    if len(pairwise_distance_index) > 0:
-        atom_i, atom_j = (list(col) for col in zip(*pairwise_distance_index))
-        (
-            features["pairwise_distance_upper_bound"],
-            features["pairwise_distance_lower_bound"],
-        ) = update_bounds_by_equivalence_groups(
-            atom_i,
-            atom_j,
-            features["pairwise_distance_upper_bound"],
-            features["pairwise_distance_lower_bound"],
-            groups,
-        )
-
-    # remove experimental torsions related to equivalent atoms
-    experimental_torsion_index = features["experimental_torsion_index"]
-    if len(experimental_torsion_index) > 0:
-        keep = [
-            j
-            for j, c in enumerate(experimental_torsion_index)
-            if sum(i in eq_atoms for i in c) == 0
-        ]
-        features["experimental_torsion_index"] = [
-            features["experimental_torsion_index"][j] for j in keep
-        ]
-        features["experimental_torsion_force_constant"] = [
-            features["experimental_torsion_force_constant"][j] for j in keep
-        ]
-        features["experimental_torsion_sign"] = [
-            features["experimental_torsion_sign"][j] for j in keep
-        ]
-
-    return features
-
-
-def update_bounds_by_equivalence_groups(
-    atom_idx_i: List[int],
-    atom_idx_j: List[int],
-    upper_A: List[float],
-    lower_B: List[float],
-    groups: List[List[int]],
-    undirected: bool = True,
-) -> Tuple[List[float], List[float]]:
-    """Relax bounds for constraints involving symmetry-equivalent atoms.
-
-    For each constraint (i, j), we map atoms to their equivalence-group IDs. All
-    constraints sharing the same (group(i), group(j)) are aggregated by taking:
-    - upper bound = max over the group-pair
-    - lower bound = min over the group-pair
-    The aggregated bounds are then assigned back to each original constraint.
-    """
-    n = len(atom_idx_i)
-    if not (len(atom_idx_j) == len(upper_A) == len(lower_B) == n):
-        raise ValueError(
-            "`atom_idx_i`, `atom_idx_j`, `upper_A`, and `lower_B` must have the same length."
-        )
-
-    reps = {atom: group_idx for group_idx, group in enumerate(groups) for atom in group}
-
-    max_upper, min_lower = {}, {}
-
-    for i, j, ua, lb in zip(atom_idx_i, atom_idx_j, upper_A, lower_B):
-        ri, rj = reps[int(i)], reps[int(j)]
-        if undirected and ri > rj:
-            ri, rj = rj, ri
-        key = (ri, rj)
-        max_upper[key] = ua if key not in max_upper else max(max_upper[key], ua)
-        min_lower[key] = lb if key not in min_lower else min(min_lower[key], lb)
-
-    new_upper, new_lower = [], []
-    for i, j in zip(atom_idx_i, atom_idx_j):
-        ri, rj = reps[int(i)], reps[int(j)]
-        if undirected and ri > rj:
-            ri, rj = rj, ri
-        key = (ri, rj)
-        new_upper.append(max_upper[key])
-        new_lower.append(min_lower[key])
-
-    return new_upper, new_lower
 
 
 class DSU:

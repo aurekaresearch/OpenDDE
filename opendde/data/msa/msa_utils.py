@@ -9,6 +9,7 @@ import numpy as np
 
 from opendde.data.constants import (
     DNA_CHAIN,
+    LIGAND_CHAIN_TYPES,
     MSA_DNA_SEQ_TO_ID,
     MSA_PROTEIN_SEQ_TO_ID,
     MSA_RNA_SEQ_TO_ID,
@@ -34,7 +35,6 @@ _UNIREF_REGEX = re.compile(r"^UniRef100_[^_]+_([^_/]+)")
 
 MSA_GAP_IDX = STD_RESIDUES_WITH_GAP["-"]
 NUM_SEQ_NUM_RES_MSA_FEATURES = ("msa", "msa_mask", "deletion_matrix")
-NUM_SEQ_MSA_FEATURES = ("msa_species_identifiers",)
 MSA_PAD_VALUES: dict[str, int] = {
     "msa": MSA_GAP_IDX,
     "msa_mask": 1,
@@ -97,18 +97,43 @@ class MSACore:
         msa_arr = np.zeros((rows, cols), dtype=np.int32)
         del_arr = np.zeros((rows, cols), dtype=np.int32)
 
-        for i, seq in enumerate(sequences):
-            char_arr = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
-            mapped = lut[char_arr]
-            aligned_mask = mapped >= 0
-            aligned_vals = mapped[aligned_mask]
-            # Deletion counts: number of insertion chars before each aligned position
-            cum_inserts = np.cumsum(~aligned_mask)
-            insert_before_aligned = cum_inserts[aligned_mask]
-            del_counts = np.diff(insert_before_aligned, prepend=0)
-            n = min(len(aligned_vals), cols)
-            msa_arr[i, :n] = aligned_vals[:n]
-            del_arr[i, :n] = del_counts[:n]
+        # All rows are handled as one flat buffer. Insertion characters are sparse,
+        # so deletion counts are derived from runs of insertion positions.
+        lut8 = lut.astype(np.uint8)  # insertion chars (-1) -> 255
+        lengths = np.fromiter(map(len, sequences), dtype=np.int64, count=rows)
+        ends = np.cumsum(lengths)
+        starts = ends - lengths
+        mapped = lut8[np.frombuffer("".join(sequences).encode("ascii"), dtype=np.uint8)]
+        aligned_mask = mapped != 255
+        aligned_vals = mapped[aligned_mask]
+        ins_pos = np.flatnonzero(~aligned_mask)
+        ins_row = np.searchsorted(ends, ins_pos, side="right")
+        n_ins = np.bincount(ins_row, minlength=rows)
+        n_aligned = lengths - n_ins
+
+        if (n_aligned == cols).all():
+            msa_arr[:] = aligned_vals.reshape(rows, cols)
+        else:
+            a_row = np.repeat(np.arange(rows), n_aligned)
+            a_col = np.arange(len(aligned_vals)) - np.repeat(
+                np.cumsum(n_aligned) - n_aligned, n_aligned
+            )
+            keep = a_col < cols
+            msa_arr[a_row[keep], a_col[keep]] = aligned_vals[keep]
+
+        # One run of consecutive insertion chars (within a row) is the deletion count
+        # of the next aligned position.
+        run_start = np.flatnonzero(
+            np.concatenate(([True], (np.diff(ins_pos) != 1) | (np.diff(ins_row) != 0)))
+        )[: len(ins_pos)]
+        run_len = np.diff(np.append(run_start, len(ins_pos)))
+        run_row = ins_row[run_start]
+        ins_before_row = np.cumsum(n_ins) - n_ins
+        run_col = (
+            ins_pos[run_start] - starts[run_row] - (run_start - ins_before_row[run_row])
+        )
+        keep = (run_col < n_aligned[run_row]) & (run_col < cols)
+        del_arr[run_row[keep], run_col[keep]] = run_len[keep]
         return msa_arr, del_arr
 
 
@@ -469,3 +494,66 @@ def map_to_standard(
         )
 
     return result
+
+
+def get_safe_entity_id_for_template_copy(
+    bioassembly: Mapping[int, Mapping[str, Any]],
+) -> List[str]:
+    """Identifies entity IDs that have consistent sequences across all chains."""
+    eid_to_seqs = {}
+    for aid, info in bioassembly.items():
+        eid = info["entity_id"]
+        seq = info["sequence"]
+        eid_to_seqs.setdefault(eid, set()).add(seq)
+    return [eid for eid, seqs in eid_to_seqs.items() if len(seqs) == 1]
+
+
+def ensure_ends_with_newline(s: Optional[str]) -> Optional[str]:
+    """
+    Ensure the given string ends with a newline character.
+
+    If the string is non-empty and does not already end with '\\n',
+    append '\\n'. Empty strings are returned unchanged.
+
+    Args:
+        s (str): Input string.
+
+    Returns:
+        str: The input string guaranteed to end with '\\n' when non-empty.
+    """
+    if not s:
+        return s
+    if not s.endswith("\n"):
+        s += "\n"
+    return s
+
+
+def polymer_chain_type(entity_poly_type: dict[str, str], entity_id: str) -> str:
+    return {
+        "polypeptide(L)": PROTEIN_CHAIN,
+        "polyribonucleotide": RNA_CHAIN,
+        "polydeoxyribonucleotide": DNA_CHAIN,
+    }.get(entity_poly_type.get(entity_id, "non-polymer"), LIGAND_CHAIN_TYPES)
+
+
+def select_asset(
+    *,
+    chain_id: str,
+    entity_id: str,
+    sequence: str,
+    by_chain_id: dict[str, dict[str, Any]],
+    by_entity_id: dict[str, list[dict[str, Any]]],
+) -> Optional[dict[str, Any]]:
+    if chain_id in by_chain_id:
+        return by_chain_id[chain_id]
+
+    entity_assets = by_entity_id.get(entity_id, [])
+    if len(entity_assets) == 1:
+        return entity_assets[0]
+
+    sequence_matches = [
+        asset for asset in entity_assets if asset.get("sequence") == sequence
+    ]
+    if len(sequence_matches) == 1:
+        return sequence_matches[0]
+    return None

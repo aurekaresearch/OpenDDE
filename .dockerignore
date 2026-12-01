@@ -26,6 +26,7 @@ dist
 release
 output
 opendde_data
+checkpoints
 *.pt
 *.pth
 *.ckpt

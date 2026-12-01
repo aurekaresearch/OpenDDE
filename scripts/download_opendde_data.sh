@@ -23,6 +23,10 @@ SEARCH_DATABASE_FILES=(
 OPENDDE_ROOT="${OPENDDE_ROOT_DIR:-}"
 DATA_BASE_URL="${OPENDDE_DATA_BASE_URL:-$DEFAULT_DATA_BASE_URL}"
 DEPENDENCY_URL="${OPENDDE_DEPENDENCY_URL:-}"
+DEPENDENCY_URL_EXPLICIT=0
+if [[ -n "$DEPENDENCY_URL" ]]; then
+    DEPENDENCY_URL_EXPLICIT=1
+fi
 COMMON_URL="${OPENDDE_COMMON_URL:-}"
 COMMON_URL_EXPLICIT=0
 if [[ -n "$COMMON_URL" ]]; then
@@ -32,6 +36,10 @@ elif [[ -n "${OPENDDE_DEPENDENCY_URL:-}" ]]; then
 fi
 SEARCH_DATABASE_URL="${OPENDDE_SEARCH_DATABASE_URL:-$DEFAULT_SEARCH_DATABASE_URL}"
 MODEL_NAME="${OPENDDE_MODEL_NAME:-}"
+MODEL_NAME_EXPLICIT=0
+if [[ -n "$MODEL_NAME" ]]; then
+    MODEL_NAME_EXPLICIT=1
+fi
 MODEL_SOURCE="${OPENDDE_MODEL_SOURCE:-${OPENDDE_MODEL_URL:-}}"
 CHECKPOINT_NAME="${OPENDDE_CHECKPOINT:-}"
 MODEL_MANIFEST_PATH="${OPENDDE_MODEL_MANIFEST:-${REPO_ROOT}/opendde/config/model_manifest.json}"
@@ -86,29 +94,26 @@ Options:
   --search-database-url URL  Root for hmmsearch/nhmmer search databases.
                              Defaults to OPENDDE_SEARCH_DATABASE_URL or
                              ${DEFAULT_SEARCH_DATABASE_URL}.
-  --model-name NAME          Model name. Defaults to manifest.default_model; unknown
-                             names retain the legacy <dependency-url>/<name>.pt lookup.
-  --checkpoint FILE          Released checkpoint filename from the manifest.
-                             Overrides the selected model's default checkpoint.
-  --model-source PATH_OR_URL Model source file/URL. Defaults to OPENDDE_MODEL_SOURCE,
-                             OPENDDE_MODEL_URL, otherwise the manifest checkpoint URL
-                             for a released model or <dependency-url>/<model-name>.pt.
-  --model-manifest PATH      Manifest used to verify released checkpoints. Defaults
-                             to OPENDDE_MODEL_MANIFEST or ${MODEL_MANIFEST_PATH}.
-  --skip-model-verification Allow a custom file named like an official checkpoint
-                             without checking its released size and SHA-256.
-  --skip-common              Do not download common runtime files.
-  --skip-search-database     Do not download search database files.
-  --skip-model               Do not install the model checkpoint.
+  --model-name NAME          Model name. Defaults to OPENDDE_MODEL_NAME or the
+                             manifest default_model (opendde_v2).
+  --checkpoint FILE          Released checkpoint filename
+                             (opendde_v2.pt, opendde_v2_co.pt, opendde.pt, or
+                             opendde_abag.pt). Defaults to the model's default.
+  --model-source PATH_OR_URL Local path or URL to install as the checkpoint.
+  --model-manifest PATH      Model manifest JSON path.
+  --skip-model-verification  Skip size/SHA-256 verification of released checkpoints.
+  --skip-common              Do not download the common files.
+  --skip-search-database     Do not download the search databases.
+  --skip-model               Do not install a checkpoint.
   --force                    Re-download/re-copy even if target files exist.
   --inference_only           Kept for backward compatibility; this is the default.
   -h, --help                 Show this help message.
 
 Examples:
   OPENDDE_ROOT_DIR=/data/opendde $0
-  $0 --root /data/opendde --skip-search-database --skip-model
-  $0 --root /data/opendde --model-source /path/to/opendde.pt
-  $0 --root /data/opendde --model-source https://example.com/opendde_abag.pt
+  $0 --root /data/opendde --skip-search-database --checkpoint opendde_v2_co.pt
+  $0 --root /data/opendde --skip-search-database --checkpoint opendde_abag.pt
+  $0 --root /data/opendde --model-source /path/to/opendde_v2.pt
 EOF
 }
 
@@ -124,6 +129,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dependency-url)
             DEPENDENCY_URL="${2:-}"
+            DEPENDENCY_URL_EXPLICIT=1
             if [[ "$COMMON_URL_EXPLICIT" -eq 0 ]]; then
                 COMMON_URL="$DEPENDENCY_URL"
             fi
@@ -140,6 +146,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --model-name)
             MODEL_NAME="${2:-}"
+            MODEL_NAME_EXPLICIT=1
             shift 2
             ;;
         --checkpoint)
@@ -201,6 +208,9 @@ if [[ "$DOWNLOAD_MODEL" -eq 1 ]] \
     NEEDS_MODEL_MANIFEST=1
 fi
 
+MANIFEST_DEFAULTS=""
+MANIFEST_DEFAULT_MODEL=""
+MANIFEST_SOURCE_ROOT=""
 if [[ "$NEEDS_MODEL_MANIFEST" -eq 1 ]]; then
     [[ -f "$MODEL_MANIFEST_PATH" ]] \
         || err "Model manifest is not a regular file: $MODEL_MANIFEST_PATH"
@@ -464,11 +474,24 @@ fi
 
 if [[ "$DOWNLOAD_MODEL" -eq 1 ]]; then
     if [[ -n "$CHECKPOINT_NAME" ]]; then
-        if ! model_checkpoint_url "$CHECKPOINT_NAME" >/dev/null 2>&1; then
-            err "Checkpoint is not released for model ${MODEL_NAME}: $CHECKPOINT_NAME"
+        RESOLVED_CHECKPOINT_URL=""
+        if [[ "$MODEL_NAME_EXPLICIT" -eq 1 ]]; then
+            if ! RESOLVED_CHECKPOINT_URL="$(model_checkpoint_url "$CHECKPOINT_NAME" 2>/dev/null)"; then
+                err "Checkpoint is not released for model ${MODEL_NAME}: $CHECKPOINT_NAME"
+            fi
+        else
+            if ! RESOLVED_CHECKPOINT_URL="$(released_checkpoint_url "$CHECKPOINT_NAME" 2>/dev/null)"; then
+                err "Checkpoint is not released in manifest: $CHECKPOINT_NAME"
+            fi
         fi
         MODEL_TARGET_FILE="$CHECKPOINT_NAME"
-        MODEL_SOURCE="${MODEL_SOURCE:-${DEPENDENCY_URL}/${CHECKPOINT_NAME}}"
+        if [[ -z "$MODEL_SOURCE" ]]; then
+            if [[ "$DEPENDENCY_URL_EXPLICIT" -eq 0 ]]; then
+                MODEL_SOURCE="$RESOLVED_CHECKPOINT_URL"
+            else
+                MODEL_SOURCE="${DEPENDENCY_URL}/${CHECKPOINT_NAME}"
+            fi
+        fi
     elif [[ -z "$MODEL_SOURCE" ]]; then
         MODEL_RESOLUTION=""
         if [[ "$MODEL_NAME" == "$MANIFEST_DEFAULT_MODEL" ]]; then
@@ -487,7 +510,11 @@ if [[ "$DOWNLOAD_MODEL" -eq 1 ]]; then
                 MODEL_TARGET_FILE \
                 _RESOLVED_CHECKPOINT_URL \
                 _RESOLVED_SOURCE_ROOT <<< "$MODEL_RESOLUTION"
-            MODEL_SOURCE="${DEPENDENCY_URL}/${MODEL_TARGET_FILE}"
+            if [[ "$DEPENDENCY_URL_EXPLICIT" -eq 0 ]]; then
+                MODEL_SOURCE="$_RESOLVED_CHECKPOINT_URL"
+            else
+                MODEL_SOURCE="${DEPENDENCY_URL}/${MODEL_TARGET_FILE}"
+            fi
         else
             MODEL_SOURCE="${DEPENDENCY_URL}/${MODEL_NAME}.pt"
             MODEL_TARGET_FILE="${MODEL_NAME}.pt"

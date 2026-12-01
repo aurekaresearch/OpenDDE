@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Aureka AI Research
-from .infer_dataloader import get_inference_dataloader
+from .featurizer import InferenceFeaturizer
 from .json_maker import cif_to_input_json, merge_covalent_bonds
 from .json_parser import (
     add_entity_atom_array,
@@ -10,7 +10,7 @@ from .json_parser import (
 from .json_to_feature import SampleDictToFeatures
 
 __all__ = [
-    "get_inference_dataloader",
+    "InferenceFeaturizer",
     "cif_to_input_json",
     "merge_covalent_bonds",
     "add_entity_atom_array",

@@ -15,25 +15,6 @@ class DistWrapper:
         self.local_rank = int(os.environ.get("LOCAL_RANK", 0))
         self.local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", 1))
         self.world_size = int(os.environ.get("WORLD_SIZE", 1))
-        self.num_nodes = int(self.world_size // self.local_world_size)
-        self.node_rank = int(self.rank // self.local_world_size)
-
-    def refresh(self) -> None:
-        """Refresh global coordinates after a process group is initialized.
-
-        ``DIST_WRAPPER`` is constructed at import time.  That is correct for a
-        normal ``torchrun`` launch, but libraries can initialize the default
-        process group programmatically after this module has already been
-        imported.  Keep the environment-derived local coordinates and refresh
-        the values that PyTorch can authoritatively report.
-        """
-
-        if not distributed_available():
-            return
-        self.rank = torch.distributed.get_rank()
-        self.world_size = torch.distributed.get_world_size()
-        self.num_nodes = max(1, self.world_size // self.local_world_size)
-        self.node_rank = self.rank // self.local_world_size
 
     def all_gather_object(self, obj, group=None):
         """Function to gather objects from several distributed processes.

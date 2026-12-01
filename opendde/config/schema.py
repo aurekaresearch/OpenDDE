@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Aureka AI Research
 """Typed schema for the OpenDDE inference configuration.
 
-The merge/CLI engine in :mod:`opendde.config.config` still produces a fully
+The merge/CLI engine in :mod:`opendde.config.common.parser` still produces a fully
 resolved plain dict (``GlobalConfigValue`` cross-references are already
 substituted at merge time).  :class:`OpenDDEConfig` is a typed view over that
 resolved tree: it gives static types to the ~170 consumption sites
@@ -293,7 +293,6 @@ class DistogramHeadConfig(BaseConfig):
 
 
 class ModelConfig(BaseConfig):
-    N_model_seed: int
     N_cycle: int
     input_embedder: InputEmbedderConfig
     relative_position_encoding: RelativePositionEncodingConfig
@@ -317,6 +316,7 @@ class OpenDDEConfig(BaseConfig):
     # global model dims
     c_s: int
     c_z: int
+    constraint_embedder: bool
     c_s_inputs: int
     c_atom: int
     c_atompair: int
@@ -355,8 +355,3 @@ class OpenDDEConfig(BaseConfig):
     msa_pair_as_unpair: bool
     use_template: bool
     use_rna_msa: bool
-    foldcp_mode: Literal["single", "distributed"]
-    foldcp_size_dp: int
-    foldcp_size_cp: int
-    foldcp_devices: str
-    foldcp_metrics_jsonl: str

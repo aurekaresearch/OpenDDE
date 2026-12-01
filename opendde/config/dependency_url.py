@@ -5,13 +5,14 @@ import posixpath
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
-from opendde.config.model_registry import DEFAULT_MODEL_NAME
 from opendde.config.model_manifest import (
+    checkpoint_relative_path,
     get_checkpoint_manifest,
     get_model_manifest,
     load_model_manifest,
     source_root,
 )
+from opendde.config.model_registry import DEFAULT_MODEL_NAME
 
 MODEL_MANIFEST = load_model_manifest()
 DEFAULT_MODEL_MANIFEST = get_model_manifest(DEFAULT_MODEL_NAME, MODEL_MANIFEST)
@@ -19,6 +20,7 @@ DEFAULT_CHECKPOINT_FILE = DEFAULT_MODEL_MANIFEST["default_checkpoint"]
 DEFAULT_CHECKPOINT_MANIFEST = get_checkpoint_manifest(
     DEFAULT_MODEL_MANIFEST, DEFAULT_CHECKPOINT_FILE
 )
+# Released checkpoint file of a model, under $OPENDDE_ROOT_DIR/checkpoint/.
 CHECKPOINT_FILES = {
     model["name"]: model["default_checkpoint"] for model in MODEL_MANIFEST["models"]
 }
@@ -88,8 +90,14 @@ def common_url(*parts: str) -> str:
     return _root_url(COMMON_URL_ROOT, *parts)
 
 
+_DEFAULT_CHECKPOINT_REMOTE = (
+    checkpoint_relative_path(DEFAULT_CHECKPOINT_FILE, MODEL_MANIFEST)
+    if DEPENDENCY_URL_ROOT == DEFAULT_DEPENDENCY_URL_ROOT
+    else CHECKPOINT_FILES[DEFAULT_MODEL_NAME]
+)
+
 URL = {
-    DEFAULT_MODEL_NAME: dependency_url(CHECKPOINT_FILES[DEFAULT_MODEL_NAME]),
+    DEFAULT_MODEL_NAME: dependency_url(_DEFAULT_CHECKPOINT_REMOTE),
     "ccd_components_file": common_url("components.cif"),
     "ccd_components_rdkit_mol_file": common_url("components.cif.rdkit_mol.pkl"),
     # the following files will be used if enable_template is True

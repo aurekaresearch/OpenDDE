@@ -6,22 +6,23 @@ import unittest
 import torch
 
 from opendde.config.inference import build_inference_config
-from opendde.config.model_registry import DEFAULT_MODEL_NAME, model_configs
+from opendde.config.model_registry import model_configs
 from opendde.model.sample_confidence import compute_contact_prob
 from opendde.model.utils import distogram_bin_tops, distogram_breaks
 
 
 class TestDistogramBins(unittest.TestCase):
-    def test_only_opendde_v1_profile_is_registered(self):
-        self.assertEqual(tuple(model_configs), (DEFAULT_MODEL_NAME,))
+    def test_registered_models(self):
+        self.assertEqual(tuple(model_configs), ("opendde_v1", "opendde_v2"))
 
-    def test_opendde_v1_config_uses_u96_distogram_bins(self):
-        cfg = build_inference_config(model_name=DEFAULT_MODEL_NAME)
+    def test_every_model_uses_u96_distogram_bins(self):
+        for model_name in model_configs:
+            cfg = build_inference_config(model_name=model_name)
 
-        self.assertEqual(cfg.no_bins, 96)
-        self.assertEqual(cfg.confidence.distogram.min_bin, 2.25)
-        self.assertEqual(cfg.confidence.distogram.max_bin, 25.75)
-        self.assertEqual(cfg.confidence.distogram.no_bins, 96)
+            self.assertEqual(cfg.no_bins, 96)
+            self.assertEqual(cfg.confidence.distogram.min_bin, 2.25)
+            self.assertEqual(cfg.confidence.distogram.max_bin, 25.75)
+            self.assertEqual(cfg.confidence.distogram.no_bins, 96)
 
     def test_u96_breaks_match_quarter_angstrom_grid(self):
         breaks = distogram_breaks(min_bin=2.25, max_bin=25.75, no_bins=96)

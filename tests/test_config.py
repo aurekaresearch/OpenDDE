@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest import mock
 
-from opendde.config.config import parse_configs, parse_sys_args
+from opendde.config.common.parser import parse_configs, parse_sys_args
 from opendde.config.data import data_configs
 from opendde.config.inference_defaults import inference_configs
 from opendde.config.model_base import configs as configs_base

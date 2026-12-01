@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Aureka AI Research
 import dataclasses
-import datetime
 import os
 import pathlib
 import re
@@ -459,51 +458,3 @@ def run_hmmsearch_with_a3m(
     )
     sto = convert_a3m_to_stockholm(cast(str, a3m), max_a3m_query_sequences)
     return searcher.query_with_sto(sto, model="hand")
-
-
-# Legacy compatibility / Other classes if needed
-@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
-class TemplateToolConfig:
-    """Configuration for template search tool."""
-
-    database_path: str
-    chain_poly_type: str
-    hmmsearch_config: HmmsearchConfig
-    max_a3m_query_sequences: Optional[int] = 300
-
-    def __post_init__(self) -> None:
-        """Validate template tool configuration."""
-        if self.chain_poly_type not in STANDARD_POLYMER_CHAIN_TYPES:
-            raise ValueError("Invalid chain type")
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
-class TemplateFilterConfig:
-    """Configuration for filtering template search results."""
-
-    max_subsequence_ratio: Optional[float]
-    min_align_ratio: Optional[float]
-    min_hit_length: Optional[int]
-    deduplicate_sequences: bool
-    max_hits: Optional[int]
-    max_template_date: datetime.date
-
-    @classmethod
-    def no_op_filter(cls) -> "TemplateFilterConfig":
-        """Return a filter config that doesn't filter anything."""
-        return cls(
-            max_subsequence_ratio=None,
-            min_align_ratio=None,
-            min_hit_length=None,
-            deduplicate_sequences=False,
-            max_hits=None,
-            max_template_date=datetime.date(3000, 1, 1),
-        )
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
-class TemplatesConfig:
-    """Complete configuration for the template search pipeline."""
-
-    template_tool_config: TemplateToolConfig
-    filter_config: TemplateFilterConfig

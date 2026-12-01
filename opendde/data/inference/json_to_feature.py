@@ -9,15 +9,19 @@ import numpy as np
 import torch
 from biotite.structure import AtomArray
 
+from opendde.data.constraint.distance_constraint import (
+    build_distance_constraint_tensor,
+)
 from opendde.data.core.featurizer import Featurizer
 from opendde.data.core.geometry_featurizer import GeometryFeaturizer
 from opendde.data.core.parser import AddAtomArrayAnnot
+from opendde.data.design import sanitize_unknown_residue_atoms
 from opendde.data.inference.json_parser import (
     add_entity_atom_array,
     remove_leaving_atoms,
 )
 from opendde.data.tokenizer import AtomArrayTokenizer, TokenArray
-from opendde.data.utils import int_to_letters
+from opendde.data.utils import int_to_letters, mse_to_met
 from opendde.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -799,25 +803,7 @@ class SampleDictToFeatures:
         atom_array = AddAtomArrayAnnot.add_ref_space_uid(atom_array)
         return atom_array
 
-    @staticmethod
-    def mse_to_met(atom_array: AtomArray) -> AtomArray:
-        """
-        Ref: AlphaFold3 SI chapter 2.1
-        MSE residues are converted to MET residues.
-
-        Args:
-            atom_array (AtomArray): Biotite AtomArray object.
-
-        Returns:
-            AtomArray: Biotite AtomArray object after converted MSE to MET.
-        """
-        mse = atom_array.res_name == "MSE"
-        se = mse & (atom_array.atom_name == "SE")
-        atom_array.atom_name[se] = "SD"
-        atom_array.element[se] = "S"
-        atom_array.res_name[mse] = "MET"
-        atom_array.hetero[mse] = False
-        return atom_array
+    mse_to_met = staticmethod(mse_to_met)
 
     def get_atom_array(self) -> AtomArray:
         """
@@ -832,6 +818,102 @@ class SampleDictToFeatures:
         atom_array = self.add_atom_array_attributes(atom_array, self.entity_poly_type)
         return atom_array
 
+    def _distance_constraint_tokens(
+        self,
+        atom_array: AtomArray,
+        atom_to_token_idx: np.ndarray,
+        selectors: Any,
+        label: str,
+    ) -> list[int]:
+        """Token indices of the residues named by a list of selectors."""
+        if not isinstance(selectors, list) or not selectors:
+            raise ValueError(f"{label} must be a non-empty list of selectors.")
+        tokens: set[int] = set()
+        for selector in selectors:
+            if not isinstance(selector, dict) or "entity" not in selector:
+                raise ValueError(f"{label} selectors need an 'entity'.")
+            mask = atom_array.label_entity_id == str(
+                self._strict_int(selector["entity"], f"{label}.entity")
+            )
+            if "copy" in selector:
+                mask &= atom_array.copy_id == self._strict_int(
+                    selector["copy"], f"{label}.copy"
+                )
+            if "positions" in selector:
+                positions = [
+                    self._strict_int(position, f"{label}.positions")
+                    for position in selector["positions"]
+                ]
+                mask &= np.isin(atom_array.res_id, positions)
+            hit = np.unique(atom_to_token_idx[mask])
+            if hit.size == 0:
+                raise ValueError(f"{label}: selector {selector} matches no residue.")
+            tokens.update(int(token) for token in hit)
+        return sorted(tokens)
+
+    def build_distance_constraint_feature(
+        self,
+        atom_array: AtomArray,
+        atom_to_token_idx: torch.Tensor,
+        n_token: int,
+    ) -> torch.Tensor:
+        """Resolve ``distance_constraint`` into the pair tensor of the constraint
+        embedder, shaped [N_token, N_token, 5].
+
+        ``pair`` entries bound the distance between every token of ``left`` and
+        every token of ``right``; ``site`` entries ask that each ``site`` token
+        lies within ``max_distance`` of its nearest ``source`` token. Distances
+        are in angstrom between representative atoms (CA, C1' for nucleotides).
+        """
+        spec = self.single_sample_dict["distance_constraint"]
+        if not isinstance(spec, dict) or not spec or set(spec) - {"pair", "site"}:
+            raise ValueError(
+                "distance_constraint must be an object with the keys pair and/or site."
+            )
+        token_of_atom = atom_to_token_idx.numpy()
+        pair_constraints, site_constraints = [], []
+        for index, entry in enumerate(spec.get("pair", [])):
+            label = f"distance_constraint.pair[{index}]"
+            pair_constraints.append(
+                (
+                    self._distance_constraint_tokens(
+                        atom_array, token_of_atom, entry.get("left"), f"{label}.left"
+                    ),
+                    self._distance_constraint_tokens(
+                        atom_array, token_of_atom, entry.get("right"), f"{label}.right"
+                    ),
+                    self._strict_number(
+                        entry.get("min_distance", 0.0), f"{label}.min_distance"
+                    ),
+                    self._strict_number(
+                        entry.get("max_distance"), f"{label}.max_distance"
+                    ),
+                )
+            )
+        for index, entry in enumerate(spec.get("site", [])):
+            label = f"distance_constraint.site[{index}]"
+            site_constraints.append(
+                (
+                    self._distance_constraint_tokens(
+                        atom_array,
+                        token_of_atom,
+                        entry.get("source"),
+                        f"{label}.source",
+                    ),
+                    self._distance_constraint_tokens(
+                        atom_array, token_of_atom, entry.get("site"), f"{label}.site"
+                    ),
+                    self._strict_number(
+                        entry.get("max_distance"), f"{label}.max_distance"
+                    ),
+                )
+            )
+        return build_distance_constraint_tensor(
+            n_token,
+            pair_constraints=pair_constraints,
+            site_constraints=site_constraints,
+        )
+
     def get_feature_dict(self) -> tuple[dict[str, torch.Tensor], AtomArray, TokenArray]:
         """
         Generates a feature dictionary from the input sample dictionary.
@@ -842,7 +924,7 @@ class SampleDictToFeatures:
                 - An AtomArray object.
                 - A TokenArray object.
         """
-        atom_array = self.get_atom_array()
+        atom_array = sanitize_unknown_residue_atoms(self.get_atom_array())
 
         aa_tokenizer = AtomArrayTokenizer(atom_array)
         token_array = aa_tokenizer.get_token_array()
@@ -883,4 +965,10 @@ class SampleDictToFeatures:
                     atom_array, feature_dict["user_rigid_movable_atom"]
                 )
             )
+        if "distance_constraint" in self.single_sample_dict:
+            feature_dict["constraint_feature"] = {
+                "distance": self.build_distance_constraint_feature(
+                    atom_array, feature_dict["atom_to_token_idx"], len(token_array)
+                )
+            }
         return feature_dict, atom_array, token_array

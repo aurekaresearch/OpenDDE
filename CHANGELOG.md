@@ -6,6 +6,76 @@ User-facing changes to OpenDDE are documented here.
 
 No changes yet.
 
+## [2.0.0] - 2026-12-01
+
+### Added
+
+- Added the 1B-parameter `opendde_v2` model architecture (`c_s = c_z = 512`,
+  `c_z_pair_diffusion = 256`; 1,021M parameters) and released `opendde_v2.pt`
+  (general-purpose) and `opendde_v2_co.pt` (design-optimized for *de novo*
+  binder and backbone design) under `aurekaresearch/OpenDDE`
+  (`checkpoints/v2/`).
+- Added native trunk distance-constraint conditioning (`constraint_embedder`)
+  for `opendde_v2` via the per-job input JSON `distance_constraint` field
+  (`site` and `pair` bounds), alongside existing TFG guidance (`constraint`
+  with `--use_tfg_guidance true`). See `docs/constraints.md` and
+  `examples/constraint/example_constraint_msa.json`.
+- Added masked polymer backbone design directly in `runner/batch_inference.py pred`
+  using `X` (`proteinChain`) or `N` (`rnaSequence` / `dnaSequence`), with
+  automatic MSA/template clearing at masked positions. See `docs/design.md`.
+- Added minimal single-GPU finetuning in `runner/finetune.py` for custom
+  `.cif`, `.cif.gz`, and `.pdb` structures (`--trainable diffusion` or `all`),
+  producing inference-compatible checkpoints.
+- Added automatic `OpenDDE-Kernel` integration for `opendde_v2` inference via
+  `opendde_kernel.opendde_inference_context` when `opendde-kernel` is installed
+  (`OPENDDE_KERNEL=auto|0|1`, see `docs/kernels.md`), along with documentation
+  for checkpoints (`docs/checkpoints.md`), constraints (`docs/constraints.md`),
+  binder backbone design (`docs/design.md`), and the v2 release note in
+  `docs/releases/2.0.0.md`.
+- Added `LICENSE-OpenDDE-v2.md` (`OpenDDE-v2 Community License`) governing
+  `opendde_v2` weights and model derivatives while keeping the codebase,
+  tooling, documentation, and `opendde_v1` weights under `Apache-2.0`.
+
+### Changed
+
+- Changed the default model from `opendde_v1` to `opendde_v2` (loading
+  `$OPENDDE_ROOT_DIR/checkpoint/opendde_v2.pt` by default; pass `-n opendde_v1`
+  for v1 checkpoints).
+- Updated runtime requirements to CPython `3.12`–`3.14` (`3.13` default) and
+  PyTorch `>=2.12,<2.16`, with Linux `x86_64` `opendde[gpu]` installing
+  `opendde-kernel>=1.0.0,<2` (CUDA `13.0` / PyTorch `2.12`) directly from PyPI,
+  and built the optional fast CUDA LayerNorm extension with C++20.
+- Kept `--dtype bf16` as the default inference precision (with `--enable_tf32 true`;
+  pass `--dtype fp32` for full precision).
+- Skipped random weight initialization before strict checkpoint loads
+  (`load_strict=True`) and preserved per-atom pLDDT when
+  `--need_atom_confidence false`.
+- Organized released checkpoints on Hugging Face (`aurekaresearch/OpenDDE`,
+  revision `e37b53cd1a703bb96a51daa48981126721768369`) into `checkpoints/v1/`
+  and `checkpoints/v2/`, and updated `opendde/config/dependency_url.py`,
+  `scripts/download_opendde_data.sh`, `README.md`, and `docs/supported_models.md`.
+
+### Removed
+
+- Removed multi-GPU Fold-CP context-parallel inference
+  (`opendde/distributed/foldcp/`, `--foldcp_*` options, and
+  `docs/foldcp_e2e_baseline.md`).
+
+### Compatibility
+
+- `opendde_v1` checkpoints (`opendde.pt`, `opendde_abag.pt`) remain supported
+  via `-n opendde_v1` and keep identical SHA-256 digests under `checkpoints/v1/`.
+- Passing `distance_constraint` to `opendde_v1` raises an error; use TFG
+  (`constraint` with `--use_tfg_guidance true`) for `opendde_v1`.
+- Scripts that relied on default `-n opendde_v1`, Python `3.11`, default
+  `--dtype bf16`, or Fold-CP (`--foldcp_*`) must update accordingly (pass
+  `-n opendde_v1` / `--dtype bf16` explicitly or upgrade to Python `3.12+` and
+  `opendde_v2.pt`).
+- `opendde doctor`, Apple Silicon MPS (`--device mps`), `OPENDDE_TRUNK_CACHE`,
+  `OPENDDE_VINA_FAST`, and the `examples/cofold/` and `examples/tfg/` layout
+  remain supported (with new v2 native distance-constraint examples under
+  `examples/constraint/`).
+
 ## [1.2.0] - 2026-10-09
 
 ### Added
@@ -224,7 +294,8 @@ For installation and upgrade commands, see the
 
 - Initial PyPI bootstrap release of the `opendde` package name.
 
-[Unreleased]: https://github.com/aurekaresearch/OpenDDE/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/aurekaresearch/OpenDDE/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/aurekaresearch/OpenDDE/releases/tag/v2.0.0
 [1.2.0]: https://github.com/aurekaresearch/OpenDDE/releases/tag/v1.2.0
 [1.1.1]: https://github.com/aurekaresearch/OpenDDE/releases/tag/v1.1.1
 [1.1.0]: https://github.com/aurekaresearch/OpenDDE/releases/tag/v1.1.0

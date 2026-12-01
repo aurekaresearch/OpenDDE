@@ -246,17 +246,11 @@ def validate_release(tag: str | None = None) -> tuple[list[str], str]:
     _validate_optional_release_notes(version, changelog_section, errors)
 
     docker_image = "aurekaresearch/opendde:v1"
-    docker_guide = _read_text("docs/docker_installation.md")
     readme = _read_text("README.md")
     supported_models = _read_text("docs/supported_models.md")
     _require(
         docker_image in readme,
         "README lacks the v1 image tag",
-        errors,
-    )
-    _require(
-        docker_image in docker_guide,
-        "Docker guide lacks the v1 image tag",
         errors,
     )
     if manifest:

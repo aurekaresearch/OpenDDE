@@ -110,9 +110,7 @@ def convert_one_json_dict(obj: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     return obj, format_converted
 
 
-def msa_search(
-    seqs: Sequence[str], msa_res_dir: str, mode: Optional[str] = None
-) -> Sequence[str]:
+def msa_search(seqs: Sequence[str], msa_res_dir: str) -> Sequence[str]:
     """
     Perform MSA search using the public ColabFold MMseqs2 service and return the
     resulting per-sequence subdirectories.
@@ -123,30 +121,21 @@ def msa_search(
     Args:
         seqs (Sequence[str]): List of protein sequences.
         msa_res_dir (str): Directory to save MSA results.
-        mode (Optional[str]): Deprecated compatibility argument; ignored.
 
     Returns:
         Sequence[str]: List of directories containing MSA results for each sequence.
     """
-    if mode is not None:
-        logger.warning(
-            "mode/msa_server_mode is deprecated and ignored; OpenDDE now uses "
-            "the ColabFold-compatible MMseqs2 service path."
-        )
     os.makedirs(msa_res_dir, exist_ok=True)
     return search_and_build_msa(seqs, msa_res_dir)
 
 
-def update_seq_msa(
-    infer_seq: dict, msa_res_dir: str, mode: Optional[str] = None
-) -> dict:
+def update_seq_msa(infer_seq: dict, msa_res_dir: str) -> dict:
     """
     Update the sequences in the inference dictionary with their respective MSA paths.
 
     Args:
         infer_seq (dict): The task data containing sequences.
         msa_res_dir (str): Directory where MSA results are stored.
-        mode (Optional[str]): Deprecated compatibility argument; ignored.
 
     Returns:
         dict: The updated task data.
@@ -157,7 +146,7 @@ def update_seq_msa(
             protein_seqs.append(sequence["proteinChain"]["sequence"])
     if len(protein_seqs) > 0:
         protein_seqs = sorted(protein_seqs)
-        msa_res_subdirs = msa_search(protein_seqs, msa_res_dir, mode=mode)
+        msa_res_subdirs = msa_search(protein_seqs, msa_res_dir)
 
         assert len(msa_res_subdirs) == len(protein_seqs), "msa search failed"
         protein_msa_res = dict(zip(protein_seqs, msa_res_subdirs))
@@ -182,7 +171,6 @@ def update_infer_json(
     json_file: str,
     out_dir: str,
     use_msa: bool = True,
-    mode: Optional[str] = None,
     json_output_dir: Optional[str] = None,
 ) -> Tuple[str, bool]:
     """
@@ -193,7 +181,6 @@ def update_infer_json(
         json_file (str): Path to the input JSON file.
         out_dir (str): Directory to save MSA results.
         use_msa (bool): Whether to perform MSA search if missing.
-        mode (Optional[str]): Deprecated compatibility argument; ignored.
         json_output_dir (Optional[str]): Directory for the generated JSON.
             Defaults to the source JSON directory for API compatibility.
 
@@ -221,7 +208,6 @@ def update_infer_json(
             update_seq_msa(
                 infer_data,
                 os.path.join(out_dir, task_name, "msa"),
-                mode=mode,
             )
     if actual_updated or json_need_converted:
         generated_dir = (

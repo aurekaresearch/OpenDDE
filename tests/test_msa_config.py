@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Aureka AI Research
 import unittest
 
-from opendde.config.config import parse_configs
+from opendde.config.common.parser import parse_configs
 from opendde.config.data import data_configs
 from opendde.config.inference_defaults import inference_configs
 from opendde.config.model_base import configs as configs_base
@@ -40,7 +40,8 @@ class TestMSAConfig(unittest.TestCase):
             c_s_inputs=4,
             msa_configs={"msa_depth": 8},
         )
-        self.assertEqual(module.msa_depth, 8)
+        self.assertEqual(module.train_msa_depth, 8)
+        self.assertEqual(module.eval_msa_depth, 8)
 
 
 if __name__ == "__main__":

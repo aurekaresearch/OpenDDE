@@ -9,17 +9,18 @@ pair that attains it:
 The energy is 0.5 * sum over the k smallest d (stable sort) of relu(d - 4.5)^2, and each of the k selected groups pulls its
 probe atom towards its fixed atom with the force relu(d - 4.5) * vec / max(|vec|, 1e-6).
 
-The kernel reproduces every distance bit for bit: the fp32 formula of torch.cdist(donot_use_mm) (squares rounded
-separately, summed as (dx^2 + dz^2) + dy^2, IEEE sqrt; clash_field.cdist_order_matches() checks that the installed torch
-reduces in that order), the per-group minimum and the first-index tie rule on the flat index j * P + p, and +inf for padded
-slots. One program per (pose, group) runs a fixed tiled loop over the probe points, with no atomics and no
-data-dependent reduction order. Energy and gradient are ordinary torch expressions on the returned (d, a_slot, p_slot).
+The kernel reproduces every distance bit for bit: the fp32 formula of
+torch.cdist(donot_use_mm) (squares rounded separately, summed as (dx^2 + dz^2) + dy^2,
+IEEE sqrt; clash_grid.cdist_order_matches() checks that the installed torch reduces in
+that order), the per-group minimum and the first-index tie rule on the flat index j * P
++ p, and +inf for padded slots. One program per (pose, group) runs a fixed tiled loop
+over the probe points, with no atomics and no data-dependent reduction order. Energy and
+gradient are ordinary torch expressions on the returned (d, a_slot, p_slot).
 
 Entry points
     group_min_distance_fast(A [Q,M,3], B [S,N,3], inst_of_pose [Q] long, grp [n,m] long, para [P] long)
         -> d [Q,n] fp32, a_slot [Q,n] long, p_slot [Q,n] long
-    group_min_distance_dense(...)   the same values from torch.cdist
-    contact_terms(d, k)             energy, violations and indices of the k closest groups
+    rigid_core.group_min_distance(...)   the same values from torch.cdist
     candidate_group_nn(A_sub [S,Pm,3], R_all [S*NC,9], t_all [S*NC,3], Q [S,G,3]) -> [S*NC, G] nearest-probe distance of every
         valid group point for every candidate pose, placed in-kernel (the bound used by the shortlist stage of rigid_core.search)
     nearest_fixed_distance(X, B)    nearest fixed atom of every moving atom
@@ -28,8 +29,6 @@ Entry points
 import torch
 import triton
 import triton.language as tl
-
-TARGET = 4.5
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -144,31 +143,9 @@ def group_min_distance_fast(A, B, inst_of_pose, grp, para, block_p=128, warps=4)
     return d, idx // P, idx % P
 
 
-def group_min_distance_dense(A, B, inst_of_pose, grp, para):
-    """The same values from torch.cdist. B is gathered per pose through inst_of_pose."""
-    Q, n, m = A.shape[0], grp.shape[0], grp.shape[1]
-    valid = grp >= 0
-    B_inst = B[inst_of_pose.long()]
-    gp = B_inst[:, grp.clamp_min(0).reshape(-1)].reshape(Q, n, m, 3)
-    dist = torch.cdist(
-        gp.reshape(Q, n * m, 3), A[:, para], compute_mode="donot_use_mm_for_euclid_dist"
-    ).reshape(Q, n, m, -1)
-    dist = dist.masked_fill(~valid[None, :, :, None], float("inf"))
-    dmin, arg = dist.reshape(Q, n, -1).min(-1)
-    P = para.numel()
-    return dmin, arg // P, arg % P
-
-
-def contact_terms(d, k):
-    """0.5 * sum over the k smallest d of relu(d - TARGET)^2 (stable sort: ties keep the group order)."""
-    ordered, order = torch.sort(d, dim=-1, stable=True)
-    vals, idx = ordered[:, :k], order[:, :k]
-    violation = torch.relu(vals - TARGET)
-    return 0.5 * violation.square().sum(-1), violation, idx
-
-
 # ----------------------------------------------------------------------------------------------------------------------
-# shortlist stage: nearest-probe distance of every valid group point for every candidate pose (bound, not bit-matched)
+# shortlist stage: nearest-probe distance of every valid group point for every candidate
+# pose (bound, not bit-matched)
 # ----------------------------------------------------------------------------------------------------------------------
 @triton.jit
 def _candidate_nn_kernel(
@@ -252,7 +229,8 @@ def candidate_group_nn(A_sub, R_all, t_all, Qpts, block_g=32, block_m=64, warps=
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# nearest fixed atom of every moving atom (bit-identical to torch.cdist(X, B, donot_use_mm).min(-1).values)
+# nearest fixed atom of every moving atom (bit-identical to torch.cdist(X, B,
+# donot_use_mm).min(-1).values)
 # ----------------------------------------------------------------------------------------------------------------------
 @triton.jit
 def _nn_min_kernel(

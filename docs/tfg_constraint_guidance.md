@@ -11,9 +11,11 @@ and the weights are untouched.
 | Mode | When it runs | What it does |
 | --- | --- | --- |
 | Rigid-body guidance (default) | `--use_tfg_guidance true`, and `movable_chains` is given or the complex has exactly two chains | The `movable_chains` move as one rigid body until the contacts are met; no atom is displaced on its own. A move that adds a severe clash or does not lower the energy is refused. The atom restraint is switched off. |
-| Atom restraint | `OPENDDE_RIGID_CONTACT=off`, or a contact request without `movable_chains` on a complex with more than two chains | `UserDistanceRestraintPotential` pulls the listed atom pairs into their `[min_distance, max_distance]` window during sampling. Each atom moves independently, and a pair ends at the edge of its window. |
+| Atom restraint | `rigid.contact=off`, or a contact request without `movable_chains` on a complex with more than two chains | `UserDistanceRestraintPotential` pulls the listed atom pairs into their `[min_distance, max_distance]` window during sampling. Each atom moves independently, and a pair ends at the edge of its window. |
 
-`OPENDDE_RIGID_CONTACT` is `auto` by default: rigid-body guidance runs when TFG is
+The settings below live under `sample_diffusion.guidance.rigid` (see
+[Settings](#default-settings) for how to set them). `rigid.contact` is `auto` by
+default: rigid-body guidance runs when TFG is
 enabled and the input carries an epitope request or contact pairs it can apply,
 and an input without a constraint is not touched. `on` forces it (the run stops
 with an error if there is nothing to apply or TFG is off), `off` disables it, and
@@ -21,7 +23,7 @@ with an error if there is nothing to apply or TFG is off), `off` disables it, an
 rigid guidance; it is the matched control for an experiment.
 
 `constraint.epitope` is applied only by rigid-body guidance: with
-`OPENDDE_RIGID_CONTACT=off` or `control`, or without `--use_tfg_guidance true`,
+`rigid.contact=off` or `control`, or without `--use_tfg_guidance true`,
 the run stops with an error.
 
 ## How rigid-body guidance runs
@@ -40,63 +42,53 @@ moved.
   energy one without a severe overlap if it improves on the current pose:
   1,500 poses for a contact request, 4,440 for an epitope on one chain (2,880 on
   several chains).
-- **Early pass** (`OPENDDE_RIGID_X0_START`): at the scheduled steps the
+- **Early pass** (`rigid.early_*`): at the scheduled steps the
   denoiser's clean estimate is refined, searched for the samples that still miss
   the request, and refined again; the sampler continues from the corrected
   estimate.
-- **Late pass** (`OPENDDE_RIGID_START`, `OPENDDE_RIGID_EVERY`): on the sampled
-  state, a coarse search at step `OPENDDE_RIGID_START` and at the last step, and
-  a refinement at every step from `OPENDDE_RIGID_START` on that is a multiple of
-  `OPENDDE_RIGID_EVERY`, and at the last step.
+- **Late pass** (`rigid.late_*`): on the sampled state, a coarse search at step
+  `late_start` and at the last step, and a refinement at every step from
+  `late_start` on that is a multiple of `late_every`, and at the last step.
 
 ## Default settings
 
-The defaults are the settings of the evaluated runs: single GPU (no Fold-CP),
-`--use_tfg_guidance true`, `--dtype bf16`, 10 recycles, the default 200
-diffusion steps and 5 samples per seed, with TF32 off. The step numbers below
-assume 200 diffusion steps, and no environment variable has to be set:
+The defaults were tuned with `--use_tfg_guidance true`, `--dtype bf16`, 10
+recycles, the default 200 diffusion steps and 5 samples per seed, with TF32
+off. Inference defaults to `--dtype bf16` with TF32 on; pass
+`--dtype bf16 --enable_tf32 false` to match the tuned setting. The step numbers below assume 200 diffusion steps. Every
+setting is a key of `sample_diffusion.guidance.rigid`: pass
+`--tfg_rigid KEY=VALUE` (repeatable) to `runner/batch_inference.py`, or
+`--sample_diffusion.guidance.rigid.KEY VALUE` to `runner/inference.py`.
 
-| Variable | Default | Meaning |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `OPENDDE_RIGID_CONTACT` | `auto` | see above |
-| `OPENDDE_RIGID_START`, `OPENDDE_RIGID_EVERY` | `190`, `2` | late pass: coarse search at step 190 and the last step, refinement at every step from 190 that is a multiple of 2 and at the last step (with fewer than 191 steps the start is the last step; an explicit value must lie inside the run) |
-| `OPENDDE_RIGID_X0_START`, `OPENDDE_RIGID_X0_EVERY`, `OPENDDE_RIGID_X0_LAST` | `100`, `3`, `189` | early pass on the denoiser's clean estimate: steps 100, 103, ..., 187 (steps beyond the run are skipped, so a run of 100 steps or fewer has no early pass) |
-| `OPENDDE_RIGID_CORE`, `OPENDDE_VINA_FAST` | `auto` | accelerated kernels, see below |
+| `contact` | `auto` | see above |
+| `late_pass`, `late_start`, `late_every` | `true`, `190`, `2` | late pass: coarse search at step 190 and the last step, refinement at every step from 190 that is a multiple of 2 and at the last step (a start beyond the run is the last step) |
+| `early_pass`, `early_start`, `early_every`, `early_last` | `true`, `100`, `3`, `189` | early pass on the denoiser's clean estimate: steps 100, 103, ..., 187 (steps beyond the run are skipped, so a run of 100 steps or fewer has no early pass) |
+| `core` | `auto` | accelerated kernels, see below |
 
-`OPENDDE_RIGID_X0_START=off` turns the early pass off and `OPENDDE_RIGID_LATE=off`
-turns the late pass off. Worked examples with commands, inputs and a result
-checker are in [`examples/tfg/`](../examples/tfg/README.md).
+`early_pass=false` turns the early pass off and `late_pass=false` the late pass.
 
 ## Kernel switches
 
-The fast kernels are Triton kernels and need a CUDA GPU. Every switch below
-keeps a dense implementation that stays available.
+Rigid-body guidance has two implementations of the same refinement and search
+(`opendde/tfg/rigid_core.py`). The torch implementation runs on any device: the
+clash terms come from a cell grid of the fixed group that lists only the atom
+pairs within the overlap cutoff, and the coarse search skips a candidate whose
+contact energy alone already rules it out. The accelerated core uses Triton
+kernels and a provable shortlist, and needs a CUDA GPU. Both give the same poses
+up to fp32 rounding in their sums.
 
-| Variable | Values (default first) | Meaning |
+| Key | Values (default first) | Meaning |
 | --- | --- | --- |
-| `OPENDDE_RIGID_CORE` | `auto`, `on`, `off`, `check` | The accelerated core shared by both modes. `auto` uses it when a CUDA device and Triton are available and the dense implementation otherwise, without a warning; `on` does the same but warns when the core cannot be used and falls back to the dense implementation when the core raises; `check` runs both, returns the dense result and logs the parity (`EPITOPE_GUIDANCE core parity`, `RIGID_CONTACT core parity`). |
-| `OPENDDE_VINA_FAST` | `auto`, `on`, `off`, `check` | Fused kernel for `VinaStericPotential`. `auto` uses it on a CUDA device with Triton; `on` tries it on any CUDA device; both fall back to the dense implementation, with a warning if the kernel fails, and use it silently on CPU or MPS. `off` always uses the dense implementation, and `check` compares with the dense result and returns the dense one. |
+| `core` | `auto`, `on`, `off`, `check` | `auto` uses the accelerated core when a CUDA device and Triton are available and the torch implementation otherwise, without a warning; `on` does the same but warns when the core cannot be used and falls back to torch when the core raises; `off` runs torch only; `check` runs both, returns the torch result and logs the parity (`EPITOPE_GUIDANCE core parity`, `RIGID_CONTACT core parity`). |
 
 The kernels reproduce the summation order of `torch.cdist`; when the installed
-PyTorch orders it differently, guidance uses the dense implementation and logs a
-warning. The accelerated core also needs TF32 matmul off, which is the default
-(`--enable_tf32 false`); with TF32 on it is skipped and the dense implementation
-runs. The first skip of a run is logged once.
-
-## Other switches
-
-- `OPENDDE_TRUNK_CACHE=<dir>` with `OPENDDE_TRUNK_CACHE_MODE=r|w|rw` (default
-  `rw`) stores the Pairformer trunk output on disk. The key is a hash of every
-  input feature that is not a guidance feature, plus the number of recycles, so
-  inputs that differ only in their `constraint` reuse one trunk. It is bypassed
-  under Fold-CP and when several model seeds run (`N_model_seed > 1`). A cache
-  file that cannot be read or written is skipped with a warning. Cache files
-  are Python pickles: use a directory you trust.
+PyTorch orders it differently, guidance uses the torch implementation and logs
+the reason once. Rigid-body guidance runs
+with TF32 matmul off whatever `--enable_tf32` says: its moves are judged against
+hard distance gates that TF32 rounding would blur.
 
 ## Not covered
 
-Fold-CP with more than one rank per input and step counts other than 200 have
-not been validated for these modes. Without Triton or CUDA, guidance runs the
-dense implementation: it was run end to end on CPU for a small complex (see
-[`examples/tfg`](../examples/tfg/README.md#without-triton-on-cpu-or-mps)) and is
-slow on large ones. Apple MPS has not been tested.
+Step counts other than 200 have not been validated for these modes.

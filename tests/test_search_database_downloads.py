@@ -8,8 +8,8 @@ def test_template_search_downloads_missing_database(monkeypatch, tmp_path):
 
     calls = []
 
-    def fake_download(url, path, check_weight=True):
-        calls.append((url, path, check_weight))
+    def fake_download(url, path):
+        calls.append((url, path))
         Path(path).write_text(">seq\nACDE\n")
 
     monkeypatch.setattr(template_search, "download_from_url", fake_download)
@@ -27,7 +27,6 @@ def test_template_search_downloads_missing_database(monkeypatch, tmp_path):
         (
             template_search.TEMPLATE_SEARCH_DATABASE_URL,
             str(tmp_path / "db" / "pdb_seqres.fasta"),
-            False,
         )
     ]
     assert (tmp_path / "hmmsearch.a3m").exists()
@@ -161,8 +160,8 @@ def test_rna_msa_search_downloads_missing_databases(monkeypatch, tmp_path):
 
     calls = []
 
-    def fake_download(url, path, check_weight=True):
-        calls.append((url, path, check_weight))
+    def fake_download(url, path):
+        calls.append((url, path))
         Path(path).write_text(">seq\nACGU\n")
 
     class DummyMsa:
@@ -191,20 +190,11 @@ def test_rna_msa_search_downloads_missing_databases(monkeypatch, tmp_path):
     )
 
     assert calls == [
-        (
-            rna_msa_search.NT_SEARCH_DATABASE_URL,
-            str(db_paths["ntrna_database_path"]),
-            False,
-        ),
-        (
-            rna_msa_search.RFAM_SEARCH_DATABASE_URL,
-            str(db_paths["rfam_database_path"]),
-            False,
-        ),
+        (rna_msa_search.NT_SEARCH_DATABASE_URL, str(db_paths["ntrna_database_path"])),
+        (rna_msa_search.RFAM_SEARCH_DATABASE_URL, str(db_paths["rfam_database_path"])),
         (
             rna_msa_search.RNACENTRAL_SEARCH_DATABASE_URL,
             str(db_paths["rna_central_database_path"]),
-            False,
         ),
     ]
     assert (tmp_path / "out" / "rna" / "rna_msa.a3m").read_text() == ">query\nACGU\n"

@@ -1,5 +1,5 @@
-"""Epitope-only rigid guidance: move the antibody as one body until at least K of the requested
-antigen residues are in heavy-atom contact with its binding face.
+"""Epitope-only rigid guidance: move the antibody as one body until at least K of the
+requested antigen residues are in heavy-atom contact with its binding face.
 
 The request is what a user has when only the antigen epitope is known (typically from a patent):
 antigen residues, no antibody-side residue and no pairing. Nothing is read from a deposited structure and
@@ -8,33 +8,30 @@ no antibody pose is assumed; every geometric quantity comes from the coordinates
   reached   an epitope residue is reached when a heavy atom of it is within GATE of a heavy atom of the paratope
             (the paratope is the set of heavy atoms of the binding-face residues of the moving chains)
   request   at least K of the n distinct epitope residues are reached, K = max(1, ceil(min_fraction * n))
-  energy    0.5 * sum over the K epitope residues currently closest to the paratope of relu(d_e - TARGET)^2,
-            plus the soft clash term of rigid_contact weighted 10 in both the refinement and the coarse search;
-            TARGET sits inside the gate so that a pose that just satisfies the energy stays inside it after small changes
-  updates   proper rigid transformations of the moving group only (the same force and torque reduction, step clipping and
-            backtracking as rigid_contact); a move is refused if it adds a severe clash or does not lower the energy
+  energy    0.5 * sum over the K epitope residues currently closest to the paratope of relu(d_e - TARGET)^2
+            (rigid_core.GroupMinTerm) plus the soft clash term; TARGET sits inside the gate so that a pose that just
+            satisfies the energy stays inside it after small changes
+  updates   proper rigid transformations of the moving group only, by rigid_core's refinement and search (shared with
+            the contact mode); a move is refused if it adds a severe clash or does not lower the energy
   skip      a sample that already meets the request is not touched
 
-The grids and constants below are fixed by design.
+The candidate grids and constants below are fixed by design.
 Status per sample: already_satisfied_skipped, delivered, partial, search_failed.
 """
 
+import functools
 import math
-import os
+import traceback
 
 import torch
 
 from opendde.data.constants import rdkit_vdws
-from opendde.tfg import contact_core, rigid_contact as rc
+from opendde.tfg import rigid_core
+from opendde.tfg.rigid_core import GATE
 from opendde.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-GATE = 5.0
-TARGET = 4.5
-CLASH_WEIGHT_REFINE = 20.0
-CLASH_WEIGHT_SEARCH = 10.0
-OVERLAP_FRACTION = 0.85
 NORMAL_RADIUS = 12.0
 TILT_DEGREES = 15.0
 TILT_AZIMUTHS = 12
@@ -42,11 +39,13 @@ FIBONACCI_AXES = 24
 SPINS = 24
 STANDOFFS = (2.0, 4.0, 6.0, 9.0, 12.0)
 TIP_FRACTION = 0.1  # the anchor is the mean of the TIP_FRACTION of paratope atoms that reach furthest along the binding-face direction
+PATCH_FRACTION = 0.10
+PATCH_MINIMUM = 100
 
 
 def _traced(fn):
-    """Log the full traceback of a failure inside the guidance before it propagates: the sampler wrapper keeps only the message."""
-    import functools, traceback
+    """Log the full traceback of a failure inside the guidance before it propagates: the
+    sampler wrapper keeps only the message."""
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -66,32 +65,6 @@ def _traced(fn):
 def active(feats):
     """True when the request carries an epitope."""
     return feats.get("user_epitope_atom_index") is not None
-
-
-def rigid_mode(feats, tfg_enabled=True):
-    """The OPENDDE_RIGID_CONTACT mode in force for this input: "on", "off" or "control".
-
-    Unset or "auto" (the default): "on" when TFG is enabled and the input carries an epitope request, or contact pairs that rigid guidance
-    can apply (``movable_chains`` is given, or the complex has exactly two chains); "off" otherwise, so a contact request on any other
-    complex keeps the atom-level restraint and an input without a constraint is not touched. "on", "off" and "control" are taken as given.
-    """
-    value = os.environ.get("OPENDDE_RIGID_CONTACT", "auto")
-    if value not in {"auto", "off", "control", "on"}:
-        raise ValueError("Invalid OPENDDE_RIGID_CONTACT mode")
-    if value != "auto":
-        return value
-    if not tfg_enabled:
-        return "off"
-    if active(feats):
-        return "on"
-    pairs = feats.get("user_distance_restraint_index")
-    if pairs is None or pairs.numel() == 0:
-        return "off"
-    movable = feats.get("user_rigid_movable_atom")
-    if movable is not None and movable.numel() != 0:
-        return "on"
-    chains = feats["asym_id"][feats["atom_to_token_idx"]]
-    return "on" if torch.unique(chains).numel() == 2 else "off"
 
 
 def _guard(coords):
@@ -143,59 +116,8 @@ def groups(coords, feats):
     return fixed_ids, moving_ids, epi_local, valid, para_local, k
 
 
-def residue_distances(moving, fixed, epi_local, valid, para_local):
-    """Per sample and epitope residue: the smallest heavy-atom distance to the paratope, and the pair that gives it.
-
-    Returns (d [S, n], fixed slot [S, n] in 0..m-1, paratope slot [S, n] in 0..P-1)."""
-    s, n, m = moving.shape[0], epi_local.shape[0], epi_local.shape[1]
-    fixed_epi = fixed[:, epi_local.clamp_min(0).reshape(-1)].reshape(s, n, m, 3)
-    para = moving[:, para_local]
-    dist = torch.cdist(
-        fixed_epi.reshape(s, n * m, 3),
-        para,
-        compute_mode="donot_use_mm_for_euclid_dist",
-    ).reshape(s, n, m, -1)
-    dist = dist.masked_fill(~valid[None, :, :, None], float("inf"))
-    dmin, arg = dist.reshape(s, n, -1).min(-1)
-    width = para.shape[1]
-    return dmin, arg // width, arg % width, fixed_epi
-
-
 def reached_count(d):
     return (d <= GATE).sum(-1)
-
-
-def contact_terms(d, k):
-    """Energy over the K closest epitope residues and the violation each contributes."""
-    ordered, order = torch.sort(
-        d, dim=-1, stable=True
-    )  # ties keep the (canonical) row order, so the list order never matters
-    vals, idx = ordered[:, :k], order[:, :k]
-    violation = torch.relu(vals - TARGET)
-    return 0.5 * violation.square().sum(-1), violation, idx
-
-
-def contact_energy_and_gradient(x, fixed, epi_local, valid, para_local, k):
-    """Contact energy, its gradient with respect to the moving atoms [S, M, 3] and the residue distances [S, n].
-
-    Every counted epitope residue pulls its nearest paratope atom towards its own nearest atom with the force
-    relu(d - TARGET) along the pair; several residues that share a paratope atom add up (index_add, never assignment)."""
-    samples, n_moving = x.shape[0], x.shape[1]
-    d, a_slot, p_slot, fixed_epi = residue_distances(
-        x, fixed, epi_local, valid, para_local
-    )
-    energy, violation, top = contact_terms(d, k)
-    rows = torch.arange(samples, device=x.device)[:, None].expand(-1, k)
-    fa = fixed_epi[rows, top, a_slot.gather(1, top)]
-    mp = para_local[p_slot.gather(1, top)]
-    vec = x[rows, mp] - fa
-    dist = torch.linalg.vector_norm(vec, dim=-1).clamp_min(1e-6)
-    contrib = violation[..., None] * vec / dist[..., None]
-    grad = torch.zeros_like(x)
-    grad.view(-1, 3).index_add_(
-        0, (rows * n_moving + mp).reshape(-1), contrib.reshape(-1, 3)
-    )
-    return energy, grad, d
 
 
 def _status(entry_ok, final_ok, moved):
@@ -209,153 +131,23 @@ def _status(entry_ok, final_ok, moved):
     return out
 
 
-def _radii(coords, feats, moving_ids, fixed_ids):
-    table = torch.as_tensor(rdkit_vdws, device=coords.device, dtype=torch.float32)
-    element = feats["ref_element"].argmax(-1)
-    if (element == 0).any():
-        raise ValueError(
-            "epitope guidance expects heavy-atom input with known elements; an atom with element index 0 (unknown or placeholder) was found."
-        )
-    return table[element[moving_ids]][:, None] + table[element[fixed_ids]][None, :]
-
-
-def _refine_epitope_dense(coords, feats, iterations=40):
-    """Dense implementation of the epitope refinement: torch.cdist evaluation of every term, on any device."""
-    if coords.ndim != 3:
-        raise ValueError("epitope guidance requires [sample, atom, xyz].")
-    _guard(coords)
-    fixed_ids, moving_ids, epi_local, valid, para_local, k = groups(coords, feats)
-    original_dtype = coords.dtype
-    fixed = coords[:, fixed_ids].float()
-    moving = coords[:, moving_ids].float().clone()
-    rsum = _radii(coords, feats, moving_ids, fixed_ids)
-    samples = coords.shape[0]
-    n_moving = len(moving_ids)
-
-    def evaluate(x, gradient=False):
-        contact_energy, contact_grad, d = contact_energy_and_gradient(
-            x, fixed, epi_local, valid, para_local, k
-        )
-        clash_energy, severe, depth, clash_grad = rc.clash_terms(
-            x, fixed, rsum, OVERLAP_FRACTION, want_gradient=gradient
-        )
-        energy = contact_energy + 0.5 * CLASH_WEIGHT_REFINE * clash_energy
-        if not gradient:
-            return energy, severe, depth, d
-        return energy, severe, depth, d, clash_grad + contact_grad
-
-    first_energy, first_severe, _, first_d = evaluate(moving)
-    entry_ok = reached_count(first_d) >= k
-    accepted = torch.zeros(samples, device=coords.device, dtype=torch.long)
-    identity = torch.eye(3, device=coords.device).expand(samples, 3, 3)
-    entry = moving.clone()
-    for _ in range(iterations):
-        energy, severe, depth, d, grad = evaluate(moving, True)
-        satisfied = reached_count(d) >= k
-        center = moving.mean(1, keepdim=True)
-        centered = moving - center
-        translation = -0.2 * grad.sum(1) / k
-        translation *= 0.5 / torch.linalg.vector_norm(
-            translation, dim=-1, keepdim=True
-        ).clamp_min(0.5)
-        torque = torch.linalg.cross(centered, grad, dim=-1).sum(1)
-        inertia = centered.square().sum((1, 2))[:, None, None] * identity - torch.bmm(
-            centered.transpose(1, 2), centered
-        )
-        rotation = (
-            -0.15
-            * n_moving
-            / k
-            * torch.linalg.solve(inertia + 1e-3 * identity, torque[..., None]).squeeze(
-                -1
-            )
-        )
-        rotation *= 0.03 / torch.linalg.vector_norm(
-            rotation, dim=-1, keepdim=True
-        ).clamp_min(0.03)
-        found = torch.zeros(samples, device=coords.device, dtype=torch.bool)
-        next_coords = moving.clone()
-        for backtrack in range(10):
-            scale = 0.5**backtrack
-            w = rotation * scale
-            skew = torch.zeros_like(identity)
-            skew[:, 0, 1], skew[:, 0, 2] = -w[:, 2], w[:, 1]
-            skew[:, 1, 0], skew[:, 1, 2] = w[:, 2], -w[:, 0]
-            skew[:, 2, 0], skew[:, 2, 1] = -w[:, 1], w[:, 0]
-            matrix = torch.linalg.matrix_exp(skew)
-            proposal = (
-                torch.bmm(centered, matrix.transpose(1, 2))
-                + center
-                + translation[:, None] * scale
-            )
-            new_energy, new_severe, new_depth, _ = evaluate(proposal)
-            if severe.dtype == torch.bool:
-                no_new_clash = rc.no_new_severe(severe, new_severe)
-            else:
-                no_new_clash = rc.severe_transition(moving, proposal, fixed, rsum)
-            accept = (
-                (~found)
-                & (~satisfied)
-                & no_new_clash
-                & (new_depth <= depth + 1e-6)
-                & (new_energy < energy - 1e-7)
-            )
-            next_coords[accept] = proposal[accept]
-            found |= accept
-            if found.all():
-                break
-        if not found.any():
-            break
-        moving = next_coords
-        accepted += found.long()
-    final_energy, final_severe, _, final_d = evaluate(moving)
-    intact = (
-        rc.no_new_severe(first_severe, final_severe)
-        if first_severe.dtype == torch.bool
-        else rc.severe_transition(entry, moving, fixed, rsum)
-    )
-    if not bool(intact.all()):
-        raise RuntimeError("Epitope guidance introduced a severe interchain clash.")
-    result = coords.clone()
-    result[:, moving_ids] = moving.to(original_dtype)
-    # the status is read off the coordinates that are returned, not the internal state
-    returned_d, _, _, _ = residue_distances(
-        result[:, moving_ids].float(),
-        result[:, fixed_ids].float(),
-        epi_local,
-        valid,
-        para_local,
-    )
-    final_d = returned_d
-    final_ok = reached_count(final_d) >= k
-    logger.info(
-        "EPITOPE_GUIDANCE refine K=%d n=%d reached_before=%s reached_after=%s energy %s -> %s status=%s accepted=%s",
-        k,
-        epi_local.shape[0],
-        reached_count(first_d).tolist(),
-        reached_count(final_d).tolist(),
-        first_energy.tolist(),
-        final_energy.tolist(),
-        _status(entry_ok, final_ok, accepted > 0),
-        accepted.tolist(),
-    )
-    return result
-
-
 def _helper_axis(v):
-    """A coordinate axis that is not (nearly) parallel to each row of v [S,3]: x unless |v_x| > 0.9, then y. Selected with torch.where
-    rather than boolean-mask assignment."""
+    """A coordinate axis that is not (nearly) parallel to each row of v [S,3]: x unless
+    |v_x| > 0.9, then y. Selected with torch.where rather than boolean-mask assignment."""
     x = torch.tensor([1.0, 0.0, 0.0], device=v.device, dtype=v.dtype).expand_as(v)
     y = torch.tensor([0.0, 1.0, 0.0], device=v.device, dtype=v.dtype).expand_as(v)
     return torch.where((v[:, 0].abs() > 0.9)[:, None], y, x)
 
 
 def _rotation_aligning(a, b):
-    """Rotation matrices [S,3,3] taking unit vectors a to unit vectors b, exactly orthogonal with determinant 1.
+    """Rotation matrices [S,3,3] taking unit vectors a to unit vectors b, exactly
+    orthogonal with determinant 1.
 
-    Built as a rotation about the unit axis a x b by atan2(|a x b|, a . b), in double precision. The closed form with 1/(1 + a.b)
-    loses orthogonality when a.b is close to -1 (determinant 0.948 at a 0.1 degree deviation from antiparallel), so it is not
-    used; parallel and antiparallel vectors, where the axis is undefined, are handled explicitly."""
+    Built as a rotation about the unit axis a x b by atan2(|a x b|, a . b), in double
+    precision. The closed form with 1/(1 + a.b) loses orthogonality when a.b is close to
+    -1 (determinant 0.948 at a 0.1 degree deviation from antiparallel), so it is not
+    used; parallel and antiparallel vectors, where the axis is undefined, are handled
+    explicitly."""
     a64, b64 = a.double(), b.double()
     a64 = a64 / torch.linalg.vector_norm(a64, dim=-1, keepdim=True).clamp_min(1e-12)
     b64 = b64 / torch.linalg.vector_norm(b64, dim=-1, keepdim=True).clamp_min(1e-12)
@@ -377,7 +169,8 @@ def _rotation_aligning(a, b):
 
 
 def _rotation_about(axis, angle):
-    """Rotation matrices [S,3,3] about unit axes [S,3] by angles [S] (or scalar); computed in double precision."""
+    """Rotation matrices [S,3,3] about unit axes [S,3] by angles [S] (or scalar); computed
+    in double precision."""
     dtype_out = axis.dtype
     axis = axis.double()
     axis = axis / torch.linalg.vector_norm(axis, dim=-1, keepdim=True).clamp_min(1e-12)
@@ -397,12 +190,16 @@ def _rotation_about(axis, angle):
 
 
 def approach_axes(fixed, fixed_chain, epi_local, valid, centroid):
-    """Unit approach directions [A, S, 3] pointing away from the antigen at the epitope, and a note on what was used.
+    """Unit approach directions [A, S, 3] pointing away from the antigen at the epitope,
+    and a note on what was used.
 
-    For an epitope on ONE chain: the outward local normal (smallest principal axis of the heavy atoms of that chain within NORMAL_RADIUS of the
-    epitope centroid, oriented away from the chain centroid) plus TILT_AZIMUTHS tilts of TILT_DEGREES around it; a sample whose normal is degenerate
-    uses the chain-centroid-to-epitope direction (or +z) in its place, per sample, so a sample never depends on the others in its batch.
-    FIBONACCI_AXES Fibonacci-sphere axes are always added. An epitope on several chains gets only the Fibonacci axes."""
+    For an epitope on ONE chain: the outward local normal (smallest principal axis of
+    the heavy atoms of that chain within NORMAL_RADIUS of the epitope centroid, oriented
+    away from the chain centroid) plus TILT_AZIMUTHS tilts of TILT_DEGREES around it; a
+    sample whose normal is degenerate uses the chain-centroid-to-epitope direction (or
+    +z) in its place, per sample, so a sample never depends on the others in its batch.
+    FIBONACCI_AXES Fibonacci-sphere axes are always added. An epitope on several chains
+    gets only the Fibonacci axes."""
     s = fixed.shape[0]
     device, dtype = fixed.device, fixed.dtype
     axes = []
@@ -428,8 +225,10 @@ def approach_axes(fixed, fixed_chain, epi_local, valid, centroid):
         normal = normal * sign[:, None]
         finite = torch.isfinite(normal).all(-1)
         ok = ok & finite & (evals[:, 1] > 1e-6)
-        # per-sample fallback: a sample whose local normal is degenerate uses the direction from the chain centroid to the epitope,
-        # (or +z if that fails too); the other samples of the batch keep their own normals, so a sample never depends on the others
+        # per-sample fallback: a sample whose local normal is degenerate uses the
+        # direction from the chain centroid to the epitope, (or +z if that fails too); the
+        # other samples of the batch keep their own normals, so a sample never depends on
+        # the others
         fallback = outward / torch.linalg.vector_norm(
             outward, dim=-1, keepdim=True
         ).clamp_min(1e-12)
@@ -481,445 +280,156 @@ def approach_axes(fixed, fixed_chain, epi_local, valid, centroid):
     return axes, note
 
 
-def candidate_energy(x, fixed, rsum, epi_local, valid, para_local, k):
-    """Objective of the coarse search: contact energy (0.5 * sum) + CLASH_WEIGHT_SEARCH * clash energy;
-    returns (energy [S], has_severe_clash [S])."""
-    d, _, _, _ = residue_distances(x, fixed, epi_local, valid, para_local)
-    contact_energy, _, _ = contact_terms(d, k)
-    clash_energy, summary, _, _ = rc.clash_terms(x, fixed, rsum, OVERLAP_FRACTION)
-    return contact_energy + CLASH_WEIGHT_SEARCH * clash_energy, rc.severe_count(
-        summary
-    ) > 0
-
-
-PATCH_FRACTION = 0.10
-PATCH_MINIMUM = 100
-
-
-def _interface_patch(moving, fixed, fraction=PATCH_FRACTION, minimum=PATCH_MINIMUM):
-    """The antibody atoms that face the antigen in the current pose: per sample, the `n` moving atoms closest to any fixed atom (n = max(minimum, fraction * atoms), the same for every sample).
-    With the paratope defined as the whole antibody this is what defines the binding face and the tip; it needs no numbering scheme. Returns [S, n, 3]."""
-    s_, m_ = moving.shape[0], moving.shape[1]
-    n = min(m_, max(minimum, int(math.ceil(fraction * m_))))
-    out = []
-    for i in range(s_):
-        d = (
-            torch.cdist(
-                moving[i], fixed[i], compute_mode="donot_use_mm_for_euclid_dist"
-            )
-            .min(-1)
-            .values
-        )  # [M]
-        idx = torch.topk(-d, n, dim=-1).indices
-        out.append(moving[i, idx])
-    return torch.stack(out)
-
-
-def _interface_patch_fast(
-    moving, fixed, fraction=PATCH_FRACTION, minimum=PATCH_MINIMUM
-):
-    """_interface_patch with the nearest-fixed-atom distances from a fused kernel (values bit-identical to the cdist(...).min of
-    _interface_patch, so the same topk selection); the topk is taken per sample."""
-    from opendde.tfg import group_contact as _fg
-
-    s_, m_ = moving.shape[0], moving.shape[1]
-    n = min(m_, max(minimum, int(math.ceil(fraction * m_))))
-    d_all = _fg.nearest_fixed_distance(moving, fixed)  # [S, M]
-    out = []
-    for i in range(s_):
-        idx = torch.topk(-d_all[i], n, dim=-1).indices
-        out.append(moving[i, idx])
-    return torch.stack(out)
-
-
-def _radii_split(coords, feats, moving_ids, fixed_ids):
-    """(ra [M], rb [N]) with rsum == ra[:, None] + rb[None, :] exactly as in _radii."""
+def _setup(coords, feats):
+    """The two groups, the radii and the epitope term."""
+    _guard(coords)
+    fixed_ids, moving_ids, epi_local, valid, para_local, k = groups(coords, feats)
     table = torch.as_tensor(rdkit_vdws, device=coords.device, dtype=torch.float32)
     element = feats["ref_element"].argmax(-1)
-    return table[element[moving_ids]], table[element[fixed_ids]]
-
-
-@torch.no_grad()
-def _search_epitope_dense(coords, feats):
-    """Coarse pose search from the epitope geometry alone (no crystal pose, no pairing).
-
-    Each candidate turns the binding face of the moving group (the direction from the group centre to the paratope centre) towards the epitope,
-    spins it about the approach axis and places the paratope TIP (the mean of the TIP_FRACTION of paratope atoms that reach furthest along the
-    binding-face direction, a point on the antibody surface) at STANDOFFS from the epitope centre along that axis. The paratope centre itself
-    is not used as the anchor: for a paratope spread over both chains it lies inside the antibody, and a placement 2 to 12 A from the epitope
-    would bury the whole antibody in the antigen.
-    A candidate with a severe clash is dropped; the best remaining one replaces the current pose only if it has a lower energy."""
-    _guard(coords)
-    fixed_ids, moving_ids, epi_local, valid, para_local, k = groups(coords, feats)
-    fixed = coords[:, fixed_ids].float()
-    moving = coords[:, moving_ids].float()
-    samples = coords.shape[0]
-    rsum = _radii(coords, feats, moving_ids, fixed_ids)
-    asym = feats["asym_id"][feats["atom_to_token_idx"]].to(coords.device)
-    fixed_chain = asym[fixed_ids]
-    # entry state
-    d0, _, _, fixed_epi = residue_distances(moving, fixed, epi_local, valid, para_local)
-    entry_ok = reached_count(d0) >= k
-    if bool(entry_ok.all()):
-        # every sample already meets the request: nothing may move, so the candidate loop is skipped (the result is the input)
-        logger.info(
-            "EPITOPE_GUIDANCE coarse skipped: every sample already meets the request K=%d n=%d reached=%s",
-            k,
-            epi_local.shape[0],
-            reached_count(d0).tolist(),
-        )
-        return coords
-    resid_centres = (fixed_epi * valid[None, :, :, None]).sum(2) / valid.sum(1)[
-        None, :, None
-    ].clamp_min(1)
-    centroid = resid_centres.mean(1)
-    auto_face = (
-        int(para_local.numel()) == int(moving.shape[1])
-    )  # whole-antibody mode (paratope = every movable atom): no CDR-window heuristic, the binding face comes from the pose itself
-    para_pos = _interface_patch(moving, fixed) if auto_face else moving[:, para_local]
-    para_centre = para_pos.mean(1)
-    group_centre = moving.mean(1)
-    face = para_centre - group_centre
-    face = face / torch.linalg.vector_norm(face, dim=-1, keepdim=True).clamp_min(1e-6)
-    reach = (para_pos * face[:, None]).sum(-1)  # [S, P] extent along the face direction
-    n_tip = max(1, int(math.ceil(TIP_FRACTION * para_pos.shape[1])))
-    tip_idx = torch.topk(reach, n_tip, dim=-1).indices
-    tip = torch.gather(para_pos, 1, tip_idx[..., None].expand(-1, -1, 3)).mean(
-        1
-    )  # [S, 3] the paratope tip
-    axes, note = approach_axes(fixed, fixed_chain, epi_local, valid, centroid)
-
-    def score(x):
-        return candidate_energy(x, fixed, rsum, epi_local, valid, para_local, k)
-
-    best = moving.clone()
-    cur_energy, cur_bad = score(moving)
-    best_energy = torch.where(
-        cur_bad, torch.full_like(cur_energy, float("inf")), cur_energy
-    )
-    tested = 0
-    feasible = torch.zeros(samples, device=coords.device, dtype=torch.long)
-    improving = torch.zeros(samples, device=coords.device, dtype=torch.long)
-    accepted = torch.zeros(samples, device=coords.device, dtype=torch.long)
-    for u in axes:
-        align = _rotation_aligning(face, -u)
-        aligned = torch.bmm(moving - tip[:, None], align.transpose(1, 2))
-        for i in range(SPINS):
-            spin = _rotation_about(u, 2.0 * math.pi * i / SPINS)
-            rotated = torch.bmm(aligned, spin.transpose(1, 2))
-            for radius in STANDOFFS:
-                proposed = rotated + (centroid + radius * u)[:, None]
-                energy, bad = score(proposed)
-                tested += 1
-                feasible += (~bad).long()
-                improving += (energy < best_energy).long()
-                take = (~bad) & (~entry_ok) & (energy < best_energy)
-                best = torch.where(take[:, None, None], proposed, best)
-                best_energy = torch.where(take, energy, best_energy)
-                accepted += take.long()
-    result = coords.clone()
-    result[:, moving_ids] = best.to(coords.dtype)
-    d1, _, _, _ = residue_distances(
-        result[:, moving_ids].float(),
-        result[:, fixed_ids].float(),
-        epi_local,
-        valid,
-        para_local,
-    )
-    logger.info(
-        "EPITOPE_GUIDANCE coarse axes=%s candidates=%d(per axis x spins x standoffs) feasible_per_sample=%s improving_per_sample=%s accepted=%s K=%d n=%d reached_before=%s reached_after=%s energy_before=%s energy_after=%s skipped_already_satisfied=%s",
-        note,
-        tested,
-        feasible.tolist(),
-        improving.tolist(),
-        accepted.tolist(),
-        k,
-        epi_local.shape[0],
-        reached_count(d0).tolist(),
-        reached_count(d1).tolist(),
-        cur_energy.tolist(),
-        best_energy.tolist(),
-        entry_ok.tolist(),
-    )
-    return result
-
-
-# ---------------------------------------------------------------------------------------------------------------------------------
-# Guidance on the denoiser's clean estimate x0 at intermediate steps.
-# At an intermediate step the noisy state is a cloud of tens of Angstrom on which the request is trivially met, but the denoiser's prediction x0 is a
-# compact structure on which the request is meaningful. guide_x0 moves the antibody group of x0 rigidly (refinement, then a coarse search for the samples that
-# still miss the request, then a second refinement) and the sampler's Euler update uses the guided x0, so the trajectory is pulled towards a pose that
-# meets the request while the network can still adapt the interface in the remaining steps. It is on by default and OPENDDE_RIGID_X0_START=off turns
-# it off; the late pass on the sampled state (generator.py) is independent of it and can run after it.
-# ---------------------------------------------------------------------------------------------------------------------------------
-_X0_CALLS = {"n": 0}
-
-
-def x0_schedule():
-    """(start, every, last) or None. START defaults to 100, EVERY to 3 and LAST to 189 (the late pass owns the last steps);
-    OPENDDE_RIGID_X0_START=off (or empty) turns the early pass off."""
-
-    start = os.environ.get("OPENDDE_RIGID_X0_START", "100").strip()
-    if start.lower() in ("", "off"):
-        return None
-    try:
-        every = int(os.environ.get("OPENDDE_RIGID_X0_EVERY", "3"))
-        last = int(os.environ.get("OPENDDE_RIGID_X0_LAST", "189"))
-        start = int(start)
-    except ValueError as exc:
+    if (element == 0).any():
         raise ValueError(
-            "OPENDDE_RIGID_X0_START must be a step number or off, and OPENDDE_RIGID_X0_EVERY / OPENDDE_RIGID_X0_LAST step numbers"
-        ) from exc
-    if start < 0 or every < 1 or last < start:
-        raise ValueError("Invalid OPENDDE_RIGID_X0_START / EVERY / LAST")
-    return start, every, last
-
-
-def x0_step_active(step_i):
-    sch = x0_schedule()
-    if sch is None:
-        return False
-    start, every, last = sch
-    return start <= step_i <= last and (step_i - start) % every == 0
-
-
-@torch.no_grad()
-def _guide_x0_contact(x0, feats, step_i):
-    """Rigidly move the antibody group of x0 so that the requested contacts are met: local refinement first (smallest move), then, for the samples that still
-    violate a contact, the coarse pose search and a second refinement; the same order as guide_x0 uses for an epitope request. It uses the contact functions of
-    the late schedule (rc.refine_rigid_contact, rc.search_rigid_contact), so the objective and the clash gate are the same."""
-    orig_dtype = x0.dtype
-    y = x0.float()
-    if y.ndim != 3:
-        raise ValueError("contact x0 guidance expects [sample, atom, xyz]")
-    y = rc.refine_rigid_contact(y, feats, iterations=40)
-    y = rc.search_rigid_contact(y, feats)
-    y = rc.refine_rigid_contact(y, feats, iterations=40)
-    _X0_CALLS["n"] += 1
-    logger.info("RIGID_CONTACT x0 hook step=%d call=%d", step_i, _X0_CALLS["n"])
-    return y.to(orig_dtype)
-
-
-@torch.no_grad()
-def guide_x0(x0, feats, step_i):
-    """Rigidly move the antibody group of the denoiser's estimate x0 [.., S, N_atom, 3] so that the request is met. Returns x0 unchanged when the hook is not scheduled at this step."""
-
-    mode = rigid_mode(feats)
-    # A contact request gets the same early intervention on the clean estimate; samples that already satisfy it are left alone.
-    if (
-        mode == "on"
-        and not active(feats)
-        and x0_step_active(step_i)
-        and feats.get("user_distance_restraint_index") is not None
-        and feats["user_distance_restraint_index"].numel() > 0
-    ):
-        return _guide_x0_contact(x0, feats, step_i)
-    if mode != "on" or not (active(feats) and x0_step_active(step_i)):
-        return x0
-    orig_dtype = x0.dtype
-    y = x0.float()
-    batch_shape = y.shape[:-3]
-    if len(batch_shape) != 0:
-        raise ValueError("guide_x0 expects coordinates without extra batch dimensions")
-    # Smallest move first: a sample that misses the request by one residue is nudged, not re-docked. Only the samples that still miss it afterwards get the
-    # coarse re-placement (search_epitope leaves every sample that already meets the request untouched).
-    y = refine_epitope(y, feats, iterations=40)
-    y = search_epitope(y, feats)
-    y = refine_epitope(y, feats, iterations=40)
-    _X0_CALLS["n"] += 1
-    logger.info("EPITOPE_GUIDANCE x0 hook step=%d call=%d", step_i, _X0_CALLS["n"])
-    return y.to(orig_dtype)
-
-
-# ---------------------------------------------------------------------------------------------------------------------------------
-# Accelerated core (rigid_core): the same clash kernels, acceptance rule and shortlist search as the contact mode; the epitope term is the
-# fused group-minimum-distance kernel (group_contact). OPENDDE_RIGID_CORE=off runs the dense implementation above, =auto (default) runs the core
-# when a CUDA device and Triton are available and the dense implementation otherwise, =on does the same but warns when the core cannot be used and
-# falls back to the dense implementation on any exception, =check runs both on the same input, returns the dense result and logs
-# "EPITOPE_GUIDANCE core parity".
-# ---------------------------------------------------------------------------------------------------------------------------------
-def _core_dispatch(kind, core_fn, dense_fn, coords, *args):
-    import time
-
-    core = rc.rigid_core_mode()  # not rigid_core.mode(): importing rigid_core needs Triton, which a CPU-only install does not have
-    if core == "off":
-        return dense_fn(coords, *args)
-    reason = contact_core.supported(
-        coords, rc
-    )  # the same gate as the contact mode, TF32 included
-    if reason is not None:
-        contact_core.note_unsupported(core, kind, reason)
-        return dense_fn(coords, *args)
-    try:
-        t0 = time.time()
-        out = core_fn(coords, *args)
-        torch.cuda.synchronize()
-        t_fast = time.time() - t0
-    except Exception as exc:  # noqa: BLE001  the dense implementation is always available
-        logger.warning(
-            "EPITOPE_GUIDANCE core %s failed (%r); dense fallback", kind, exc
+            "epitope guidance expects heavy-atom input with known elements; an atom with element index 0 (unknown or placeholder) was found."
         )
-        return dense_fn(coords, *args)
-    if core in ("auto", "on"):
-        return out
-    t0 = time.time()
-    ref = dense_fn(coords, *args)
-    torch.cuda.synchronize()
-    diff = (out.float() - ref.float()).abs().flatten(1).amax(-1)
-    moved_a = (out.float() - coords.float()).abs().flatten(1).amax(-1) > 0
-    moved_b = (ref.float() - coords.float()).abs().flatten(1).amax(-1) > 0
-    logger.info(
-        "EPITOPE_GUIDANCE core parity %s max_abs_dX=%s moved_fast=%s moved_dense=%s t_fast=%.3fs t_dense=%.3fs",
-        kind,
-        diff.tolist(),
-        moved_a.tolist(),
-        moved_b.tolist(),
-        t_fast,
-        time.time() - t0,
+    fixed = coords[:, fixed_ids].float()
+    return dict(
+        fixed_ids=fixed_ids,
+        moving_ids=moving_ids,
+        epi_local=epi_local,
+        valid=valid,
+        para_local=para_local,
+        k=k,
+        fixed=fixed,
+        moving=coords[:, moving_ids].float(),
+        ra=table[element[moving_ids]],
+        rb=table[element[fixed_ids]],
     )
-    return ref
 
 
-@_traced
-@torch.no_grad()
-def refine_epitope(coords, feats, iterations=40):
-    return _core_dispatch(
-        "refine",
-        _refine_epitope_core,
-        _refine_epitope_dense,
-        coords,
-        feats,
-        iterations,
+def _term(setup, accelerated):
+    return rigid_core.GroupMinTerm(
+        setup["fixed"], setup["epi_local"], setup["para_local"], setup["k"], accelerated
     )
 
 
 @_traced
+@rigid_core.tf32_off()
 @torch.no_grad()
-def search_epitope(coords, feats):
-    return _core_dispatch(
-        "search", _search_epitope_core, _search_epitope_dense, coords, feats
-    )
-
-
-@torch.no_grad()
-def _refine_epitope_core(coords, feats, iterations=40):
-    from opendde.tfg import rigid_core
-
+def refine_epitope(coords, feats, iterations=40, core="auto"):
+    """Rigid refinement of the antibody group towards the epitope; ``core``
+    (sample_diffusion.guidance.rigid.core) selects the implementation."""
     if coords.ndim != 3:
         raise ValueError("epitope guidance requires [sample, atom, xyz].")
-    _guard(coords)
-    fixed_ids, moving_ids, epi_local, valid, para_local, k = groups(coords, feats)
-    fixed = coords[:, fixed_ids].float()
-    moving = coords[:, moving_ids].float()
-    ra, rb = _radii_split(coords, feats, moving_ids, fixed_ids)
-    term = rigid_core.GroupMinTerm(fixed, epi_local, para_local, k)
-    new, accepted, info = rigid_core.refine(
-        moving, ra, fixed, rb, term, iterations=iterations, gate=True
-    )
-    result = coords.clone()
-    result[:, moving_ids] = new.to(coords.dtype)
-    first_d = info["aux_first"]
-    if info["early_out"]:
+    setup = _setup(coords, feats)
+    k, n = setup["k"], setup["epi_local"].shape[0]
+
+    def run(accelerated):
+        term = _term(setup, accelerated)
+        new, accepted, info = rigid_core.refine(
+            setup["moving"],
+            setup["ra"],
+            setup["fixed"],
+            setup["rb"],
+            term,
+            iterations=iterations,
+            accelerated=accelerated,
+        )
+        result = coords.clone()
+        result[:, setup["moving_ids"]] = new.to(coords.dtype)
+        first_d = info["aux_first"]
+        # the status is read off the coordinates that are returned
+        final_d, _, _ = term.distances(result[:, setup["moving_ids"]].float())
         logger.info(
-            "EPITOPE_GUIDANCE refine K=%d n=%d reached_before=%s reached_after=%s status=all_satisfied_early_out accepted=%s",
+            "EPITOPE_GUIDANCE refine K=%d n=%d reached_before=%s reached_after=%s energy %s -> %s status=%s accepted=%s",
             k,
-            epi_local.shape[0],
+            n,
             reached_count(first_d).tolist(),
-            reached_count(first_d).tolist(),
-            [0] * coords.shape[0],
+            reached_count(final_d).tolist(),
+            info["first_energy"].tolist(),
+            info["final_energy"].tolist(),
+            _status(
+                reached_count(first_d) >= k, reached_count(final_d) >= k, accepted > 0
+            ),
+            accepted.tolist(),
         )
         return result
-    # the status is read off the coordinates that are returned, not the internal state
-    final_d, _, _ = term.distances(result[:, moving_ids].float())
-    entry_ok = reached_count(first_d) >= k
-    final_ok = reached_count(final_d) >= k
-    logger.info(
-        "EPITOPE_GUIDANCE refine K=%d n=%d reached_before=%s reached_after=%s energy %s -> %s status=%s accepted=%s",
-        k,
-        epi_local.shape[0],
-        reached_count(first_d).tolist(),
-        reached_count(final_d).tolist(),
-        info["first_energy"].tolist(),
-        info["final_energy"].tolist(),
-        _status(entry_ok, final_ok, accepted > 0),
-        accepted.tolist(),
-    )
-    return result
+
+    return rigid_core.dispatch("EPITOPE_GUIDANCE", "refine", run, coords, core)
 
 
-@torch.no_grad()
-def _search_epitope_core(coords, feats):
-    """search_epitope on the accelerated core: the same axes / spins / standoffs / tip anchor and the same selection rule as the dense loop;
-    the shortlist (clash kernel + fused group term with provable error windows) is re-evaluated exactly with `place(p)`, the dense loop's
-    own construction of candidate p."""
-    from opendde.tfg import rigid_core
+def _interface_patch(moving, fixed, accelerated):
+    """The antibody atoms that face the antigen in the current pose: per sample, the `n`
+    moving atoms closest to any fixed atom (n = max(PATCH_MINIMUM, PATCH_FRACTION *
+    atoms), the same for every sample). With the paratope defined as the whole antibody
+    this is what defines the binding face and the tip; it needs no numbering scheme.
+    Returns [S, n, 3]."""
+    s_, m_ = moving.shape[0], moving.shape[1]
+    n = min(m_, max(PATCH_MINIMUM, int(math.ceil(PATCH_FRACTION * m_))))
+    if accelerated:
+        from opendde.tfg.group_contact import nearest_fixed_distance
 
-    _guard(coords)
-    fixed_ids, moving_ids, epi_local, valid, para_local, k = groups(coords, feats)
-    fixed = coords[:, fixed_ids].float()
-    moving = coords[:, moving_ids].float()
-    samples = coords.shape[0]
-    ra, rb = _radii_split(coords, feats, moving_ids, fixed_ids)
-    asym = feats["asym_id"][feats["atom_to_token_idx"]].to(coords.device)
-    fixed_chain = asym[fixed_ids]
-    term = rigid_core.GroupMinTerm(fixed, epi_local, para_local, k)
-    d0, _, _ = term.distances(moving)
-    entry_ok = reached_count(d0) >= k
-    if bool(entry_ok.all()):
-        logger.info(
-            "EPITOPE_GUIDANCE coarse skipped: every sample already meets the request K=%d n=%d reached=%s",
-            k,
-            epi_local.shape[0],
-            reached_count(d0).tolist(),
+        nearest = nearest_fixed_distance(moving, fixed)  # [S, M]
+    else:
+        nearest = torch.stack(
+            [
+                torch.cdist(
+                    moving[i], fixed[i], compute_mode="donot_use_mm_for_euclid_dist"
+                )
+                .min(-1)
+                .values
+                for i in range(s_)
+            ]
         )
-        return coords
+    return torch.stack(
+        [moving[i, torch.topk(-nearest[i], n, dim=-1).indices] for i in range(s_)]
+    )
+
+
+def _candidates(coords, feats, setup, accelerated):
+    """The candidate poses of the coarse search and a note on the approach axes.
+
+    Each candidate turns the binding face of the moving group (the direction from the
+    group centre to the paratope centre) towards the epitope, spins it about the
+    approach axis and places the paratope TIP (the mean of the TIP_FRACTION of paratope
+    atoms that reach furthest along the binding-face direction, a point on the antibody
+    surface) at STANDOFFS from the epitope centre along that axis. The paratope centre
+    itself is not used as the anchor: for a paratope spread over both chains it lies
+    inside the antibody, and a placement 2 to 12 A from the epitope would bury the whole
+    antibody in the antigen. Candidate p = (axis * SPINS + spin) * len(STANDOFFS) +
+    standoff; place(p) builds it for every sample and transforms() gives all of them as
+    (R, t) for the accelerated search."""
+    fixed, moving = setup["fixed"], setup["moving"]
+    epi_local, valid, para_local = (
+        setup["epi_local"],
+        setup["valid"],
+        setup["para_local"],
+    )
+    samples = coords.shape[0]
     s_, n_, m_ = samples, epi_local.shape[0], epi_local.shape[1]
     fixed_epi = fixed[:, epi_local.clamp_min(0).reshape(-1)].reshape(s_, n_, m_, 3)
     resid_centres = (fixed_epi * valid[None, :, :, None]).sum(2) / valid.sum(1)[
         None, :, None
     ].clamp_min(1)
     centroid = resid_centres.mean(1)
+    # whole-antibody mode (paratope = every movable atom): the binding face comes from
+    # the pose itself
     auto_face = int(para_local.numel()) == int(moving.shape[1])
     para_pos = (
-        _interface_patch_fast(moving, fixed) if auto_face else moving[:, para_local]
+        _interface_patch(moving, fixed, accelerated)
+        if auto_face
+        else moving[:, para_local]
     )
-    para_centre = para_pos.mean(1)
-    group_centre = moving.mean(1)
-    face = para_centre - group_centre
+    face = para_pos.mean(1) - moving.mean(1)
     face = face / torch.linalg.vector_norm(face, dim=-1, keepdim=True).clamp_min(1e-6)
-    reach = (para_pos * face[:, None]).sum(-1)
+    reach = (para_pos * face[:, None]).sum(-1)  # [S, P] extent along the face direction
     n_tip = max(1, int(math.ceil(TIP_FRACTION * para_pos.shape[1])))
     tip_idx = torch.topk(reach, n_tip, dim=-1).indices
     tip = torch.gather(para_pos, 1, tip_idx[..., None].expand(-1, -1, 3)).mean(1)
-    axes, note = approach_axes(fixed, fixed_chain, epi_local, valid, centroid)
-    n_spin, n_stand = SPINS, len(STANDOFFS)
-    # candidate transforms for the shortlist kernel (bounds only; the exact placement below uses the dense loop's per-candidate ops):
-    # all spins of an axis at once.  p = (axis * SPINS + spin) * len(STANDOFFS) + standoff, the dense loop order.
-    angles = torch.tensor(
-        [2.0 * math.pi * i / n_spin for i in range(n_spin)],
-        device=coords.device,
-        dtype=torch.float64,
+    asym = feats["asym_id"][feats["atom_to_token_idx"]].to(coords.device)
+    axes, note = approach_axes(
+        fixed, asym[setup["fixed_ids"]], epi_local, valid, centroid
     )
-    stand = torch.tensor(STANDOFFS, device=coords.device, dtype=torch.float32)
-    Rs, ts, aligns = [], [], []
-    for u in axes:
-        align = _rotation_aligning(face, -u)
-        aligns.append(align)
-        spins = _rotation_about(
-            u[:, None].expand(-1, n_spin, -1).reshape(-1, 3), angles.repeat(samples)
-        ).view(samples, n_spin, 3, 3)
-        Rm = torch.matmul(spins, align[:, None])  # [S,spin,3,3]
-        shift = torch.matmul(tip[:, None, None, :], Rm.transpose(-1, -2))[
-            :, :, 0
-        ]  # [S,spin,3]
-        tt = (centroid[:, None, :] + stand[None, :, None] * u[:, None, :])[
-            :, None, :, :
-        ] - shift[:, :, None, :]  # [S,spin,stand,3]
-        Rs.append(Rm[:, :, None].expand(-1, -1, n_stand, -1, -1))
-        ts.append(tt)
-    R = torch.cat(Rs, 1).reshape(samples, -1, 3, 3).contiguous()
-    t = torch.cat(ts, 1).reshape(samples, -1, 3).contiguous()
-    P = R.shape[1]
+    aligns = [_rotation_aligning(face, -u) for u in axes]
+    n_spin, n_stand = SPINS, len(STANDOFFS)
     cache = {}
 
     def place(p):
@@ -933,31 +443,91 @@ def _search_epitope_core(coords, feats):
         rotated = torch.bmm(cache[a], spin.transpose(1, 2))
         return rotated + (centroid + STANDOFFS[r] * u)[:, None]
 
-    out = rigid_core.search(moving, ra, fixed, rb, term, R, t, place, entry_ok)
-    best_idx = out["best"]
-    best = moving.clone()
-    for p in sorted(set(best_idx[best_idx >= 0].tolist())):
-        X = place(p)
-        best = torch.where((best_idx == p)[:, None, None], X, best)
-    best_energy = out["best_energy"]
-    result = coords.clone()
-    result[:, moving_ids] = best.to(coords.dtype)
-    d1, _, _ = term.distances(result[:, moving_ids].float())
-    logger.info(
-        "EPITOPE_GUIDANCE coarse axes=%s candidates=%d(per axis x spins x standoffs) feasible_per_sample=%s improving_per_sample=%s accepted=%s K=%d n=%d reached_before=%s reached_after=%s energy_before=%s energy_after=%s skipped_already_satisfied=%s shortlist=%s reeval=%d",
-        note,
-        P,
-        out["n_feasible"].tolist(),
-        out["n_improving"].tolist(),
-        (best_idx >= 0).long().tolist(),
-        k,
-        epi_local.shape[0],
-        reached_count(d0).tolist(),
-        reached_count(d1).tolist(),
-        out["entry_energy"].tolist(),
-        best_energy.tolist(),
-        entry_ok.tolist(),
-        out["stats"]["shortlist"],
-        out["stats"]["reeval"],
-    )
-    return result
+    def transforms():
+        angles = torch.tensor(
+            [2.0 * math.pi * i / n_spin for i in range(n_spin)],
+            device=coords.device,
+            dtype=torch.float64,
+        )
+        stand = torch.tensor(STANDOFFS, device=coords.device, dtype=torch.float32)
+        Rs, ts = [], []
+        for u, align in zip(axes, aligns):
+            spins = _rotation_about(
+                u[:, None].expand(-1, n_spin, -1).reshape(-1, 3),
+                angles.repeat(samples),
+            ).view(samples, n_spin, 3, 3)
+            Rm = torch.matmul(spins, align[:, None])  # [S,spin,3,3]
+            shift = torch.matmul(tip[:, None, None, :], Rm.transpose(-1, -2))[:, :, 0]
+            tt = (centroid[:, None, :] + stand[None, :, None] * u[:, None, :])[
+                :, None, :, :
+            ] - shift[:, :, None, :]  # [S,spin,stand,3]
+            Rs.append(Rm[:, :, None].expand(-1, -1, n_stand, -1, -1))
+            ts.append(tt)
+        R = torch.cat(Rs, 1).reshape(samples, -1, 3, 3).contiguous()
+        t = torch.cat(ts, 1).reshape(samples, -1, 3).contiguous()
+        return R, t
+
+    return place, transforms, len(axes) * n_spin * n_stand, note
+
+
+@_traced
+@rigid_core.tf32_off()
+@torch.no_grad()
+def search_epitope(coords, feats, core="auto"):
+    """Coarse pose search from the epitope geometry alone (no crystal pose, no pairing):
+    the candidates of ``_candidates``; one with a severe clash is dropped, and the best
+    remaining one replaces the current pose only if it has a lower energy. A sample that
+    already meets the request is not moved; ``core`` selects the implementation."""
+    setup = _setup(coords, feats)
+    k, n = setup["k"], setup["epi_local"].shape[0]
+    d0, _, _ = _term(setup, False).distances(setup["moving"])
+    entry_ok = reached_count(d0) >= k
+    if bool(entry_ok.all()):
+        logger.info(
+            "EPITOPE_GUIDANCE coarse skipped: every sample already meets the request K=%d n=%d reached=%s",
+            k,
+            n,
+            reached_count(d0).tolist(),
+        )
+        return coords
+
+    def run(accelerated):
+        term = _term(setup, accelerated)
+        place, transforms, n_candidates, note = _candidates(
+            coords, feats, setup, accelerated
+        )
+        out = rigid_core.search(
+            setup["moving"],
+            setup["ra"],
+            setup["fixed"],
+            setup["rb"],
+            term,
+            place,
+            n_candidates,
+            entry_ok,
+            transforms=transforms,
+            accelerated=accelerated,
+        )
+        best = out["best"]
+        chosen = setup["moving"].clone()
+        for p in sorted(set(best[best >= 0].tolist())):
+            chosen = torch.where((best == p)[:, None, None], place(p), chosen)
+        result = coords.clone()
+        result[:, setup["moving_ids"]] = chosen.to(coords.dtype)
+        d1, _, _ = term.distances(result[:, setup["moving_ids"]].float())
+        logger.info(
+            "EPITOPE_GUIDANCE coarse axes=%s candidates=%d K=%d n=%d reached_before=%s reached_after=%s energy_before=%s energy_after=%s skipped_already_satisfied=%s %s",
+            note,
+            n_candidates,
+            k,
+            n,
+            reached_count(d0).tolist(),
+            reached_count(d1).tolist(),
+            out["entry_energy"].tolist(),
+            out["best_energy"].tolist(),
+            entry_ok.tolist(),
+            out["stats"],
+        )
+        return result
+
+    return rigid_core.dispatch("EPITOPE_GUIDANCE", "search", run, coords, core)

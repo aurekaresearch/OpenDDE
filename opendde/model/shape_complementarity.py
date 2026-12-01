@@ -36,11 +36,6 @@ def get_shape_comp_atom_mask(
     atom_mask = _to_bool_mask(
         label_dict.get("coordinate_mask"), n_atom=n_atom, device=device
     )
-    if "is_known_chain_condition_case" in feat_dict and bool(
-        feat_dict["is_known_chain_condition_case"].reshape(-1)[0].item()
-    ):
-        return atom_mask
-
     if "atom_supervision_mask" in label_dict:
         return _to_bool_mask(
             label_dict["atom_supervision_mask"], n_atom=n_atom, device=device
@@ -449,6 +444,173 @@ def _resolve_pair_chunk_size(pair_chunk_size: Optional[int], n_token: int) -> in
     return min(pair_chunk_size, n_token)
 
 
+def _token_centers(
+    coord: torch.Tensor,
+    atom_mask: torch.Tensor,
+    atom_to_token_idx: torch.Tensor,
+    rep_atom_mask: torch.Tensor,
+    token_role_id: Optional[torch.Tensor],
+    n_token: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-token centre and its validity: the representative atom, except that a
+    protein side-chain structural token uses the mean of its supervised atoms.
+
+    ``token_role_id`` is None outside the structural token space.
+    """
+    prefix_ndim = coord.ndim - 2
+    atom_mask_float = atom_mask.to(dtype=coord.dtype)
+    rep_atom_indices = _sorted_rep_atom_indices(
+        atom_to_token_idx=atom_to_token_idx,
+        rep_atom_mask=rep_atom_mask,
+        n_token=n_token,
+    )
+    rep_center = coord.index_select(dim=-2, index=rep_atom_indices)
+    rep_valid = atom_mask.index_select(dim=0, index=rep_atom_indices)
+    if token_role_id is None:
+        return rep_center, rep_valid
+
+    supervised_count = scatter(
+        src=atom_mask_float,
+        index=atom_to_token_idx,
+        dim=-1,
+        dim_size=n_token,
+        reduce="sum",
+    )
+    supervised_coord_sum = aggregate_atom_to_token(
+        x_atom=coord * atom_mask_float.unsqueeze(dim=-1),
+        atom_to_token_idx=atom_to_token_idx,
+        n_token=n_token,
+        reduce="sum",
+    )
+    supervised_center = supervised_coord_sum / supervised_count.clamp_min(
+        1.0
+    ).unsqueeze(dim=-1)
+    protein_sc_mask = token_role_id == STRUCTURAL_TOKEN_ROLES["protein_sc"]
+    token_center = torch.where(
+        protein_sc_mask.reshape((1,) * prefix_ndim + (n_token, 1)),
+        supervised_center,
+        rep_center,
+    )
+    center_valid = torch.where(protein_sc_mask, supervised_count > 0, rep_valid)
+    return token_center, center_valid
+
+
+def _density_gradient_chunk(
+    center_chunk: torch.Tensor,
+    all_coord: torch.Tensor,
+    same_chain_mask_chunk: torch.Tensor,
+    density_sigma: float,
+) -> torch.Tensor:
+    """Gradient of the same-chain Gaussian atom density at each token centre."""
+    prefix_ndim = all_coord.ndim - 2
+    chunk_len = center_chunk.shape[-2]
+    token_atom_delta = center_chunk.unsqueeze(dim=-2) - all_coord.unsqueeze(dim=-3)
+    token_atom_sq_dist = torch.sum(token_atom_delta * token_atom_delta, dim=-1)
+    gaussian_weight = torch.exp(
+        -token_atom_sq_dist / (2.0 * density_sigma * density_sigma)
+    )
+    gaussian_weight = gaussian_weight * same_chain_mask_chunk.reshape(
+        (1,) * prefix_ndim + (chunk_len, all_coord.shape[-2])
+    ).to(dtype=all_coord.dtype)
+    return (gaussian_weight.unsqueeze(dim=-1) * token_atom_delta).sum(dim=-2) / (
+        density_sigma * density_sigma
+    )
+
+
+def _token_normals(
+    coord: torch.Tensor,
+    atom_mask: torch.Tensor,
+    token_center: torch.Tensor,
+    token_asym_id: torch.Tensor,
+    atom_to_token_idx: torch.Tensor,
+    chunk_size: int,
+    density_sigma: float,
+    use_checkpoint: bool,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Outward surface normal of each token from its own chain's atom density,
+    and the density gradient's strength."""
+    n_token = token_center.shape[-2]
+    atom_asym_id = token_asym_id.index_select(dim=0, index=atom_to_token_idx)
+    same_chain_atom_mask = (
+        token_asym_id[:, None] == atom_asym_id[None, :]
+    ) & atom_mask[None, :]
+    token_gradient_chunks = []
+    for start in range(0, n_token, chunk_size):
+        end = min(start + chunk_size, n_token)
+        center_chunk = token_center[..., start:end, :]
+        same_chain_mask_chunk = same_chain_atom_mask[start:end]
+        if use_checkpoint:
+            token_gradient_chunks.append(
+                checkpoint(
+                    _density_gradient_chunk,
+                    center_chunk,
+                    coord,
+                    same_chain_mask_chunk,
+                    density_sigma,
+                    use_reentrant=False,
+                )
+            )
+        else:
+            token_gradient_chunks.append(
+                _density_gradient_chunk(
+                    center_chunk=center_chunk,
+                    all_coord=coord,
+                    same_chain_mask_chunk=same_chain_mask_chunk,
+                    density_sigma=density_sigma,
+                )
+            )
+    token_gradient = torch.cat(token_gradient_chunks, dim=-2)
+    normal_strength = torch.linalg.vector_norm(token_gradient, dim=-1)
+    token_normal = token_gradient / normal_strength.clamp_min(eps).unsqueeze(dim=-1)
+    return normal_strength, token_normal
+
+
+def _pool_token_score(
+    pair_score: torch.Tensor,
+    pair_mask: torch.Tensor,
+    pair_dist: torch.Tensor,
+    pool_temperature: float,
+    eps: float,
+) -> torch.Tensor:
+    """Token score: its pair scores pooled with a softmax favouring near partners."""
+    partner_logits = -(pair_dist * pair_dist) / pool_temperature
+    partner_weight = _masked_softmax(
+        logits=partner_logits,
+        mask=pair_mask,
+        dim=-1,
+        eps=eps,
+    )
+    token_score = torch.sum(partner_weight * pair_score, dim=-1)
+    return torch.where(
+        pair_mask.any(dim=-1),
+        token_score,
+        torch.zeros_like(token_score),
+    )
+
+
+def _update_pair_topk(
+    topk_values: torch.Tensor,
+    pair_score: torch.Tensor,
+    pair_mask: torch.Tensor,
+) -> None:
+    """Merge a chunk's valid pair scores into the running per-sample top-k, in place."""
+    flat_prefix_size, topk = topk_values.shape
+    flat_score = pair_score.reshape(flat_prefix_size, -1)
+    flat_mask = pair_mask.reshape(flat_prefix_size, -1)
+    for batch_idx in range(flat_prefix_size):
+        valid_values = flat_score[batch_idx][flat_mask[batch_idx]]
+        if valid_values.numel() == 0:
+            continue
+        cur_topk = min(topk, valid_values.numel())
+        chunk_topk = torch.topk(valid_values, k=cur_topk).values
+        combined = torch.cat([topk_values[batch_idx], chunk_topk], dim=0)
+        topk_values[batch_idx] = torch.topk(
+            combined,
+            k=topk,
+        ).values
+
+
 def compute_shape_complementarity_fields(
     coordinate: torch.Tensor,
     feat_dict: dict[str, Any],
@@ -489,101 +651,32 @@ def compute_shape_complementarity_fields(
         n_atom=coord.shape[-2],
         device=coord.device,
     )
-    atom_mask_float = atom_mask.to(dtype=coord.dtype)
 
-    rep_atom_indices = _sorted_rep_atom_indices(
+    token_center, center_valid = _token_centers(
+        coord=coord,
+        atom_mask=atom_mask,
         atom_to_token_idx=atom_to_token_idx,
         rep_atom_mask=rep_atom_mask,
+        token_role_id=token_role_id if is_structural else None,
         n_token=n_token,
     )
-    rep_center = coord.index_select(dim=-2, index=rep_atom_indices)
-    rep_valid = atom_mask.index_select(dim=0, index=rep_atom_indices)
-
-    supervised_count = scatter(
-        src=atom_mask_float,
-        index=atom_to_token_idx,
-        dim=-1,
-        dim_size=n_token,
-        reduce="sum",
-    )
-    supervised_coord_sum = aggregate_atom_to_token(
-        x_atom=coord * atom_mask_float.unsqueeze(dim=-1),
-        atom_to_token_idx=atom_to_token_idx,
-        n_token=n_token,
-        reduce="sum",
-    )
-    supervised_center = supervised_coord_sum / supervised_count.clamp_min(
-        1.0
-    ).unsqueeze(dim=-1)
-
-    if is_structural:
-        protein_sc_mask = token_role_id == STRUCTURAL_TOKEN_ROLES["protein_sc"]
-        token_center = torch.where(
-            protein_sc_mask.reshape((1,) * prefix_ndim + (n_token, 1)),
-            supervised_center,
-            rep_center,
-        )
-        center_valid = torch.where(protein_sc_mask, supervised_count > 0, rep_valid)
-    else:
-        token_center = rep_center
-        center_valid = rep_valid
-
     chunk_size = _resolve_pair_chunk_size(
         pair_chunk_size=pair_chunk_size,
         n_token=n_token,
     )
 
-    atom_asym_id = token_asym_id.index_select(dim=0, index=atom_to_token_idx)
-    same_chain_atom_mask = (
-        token_asym_id[:, None] == atom_asym_id[None, :]
-    ) & atom_mask[None, :]
-
     use_checkpoint = bool(checkpoint_chunks and coord.requires_grad)
-
-    def _density_gradient_chunk(
-        center_chunk: torch.Tensor,
-        all_coord: torch.Tensor,
-        same_chain_mask_chunk: torch.Tensor,
-    ) -> torch.Tensor:
-        chunk_len = center_chunk.shape[-2]
-        token_atom_delta = center_chunk.unsqueeze(dim=-2) - all_coord.unsqueeze(dim=-3)
-        token_atom_sq_dist = torch.sum(token_atom_delta * token_atom_delta, dim=-1)
-        gaussian_weight = torch.exp(
-            -token_atom_sq_dist / (2.0 * density_sigma * density_sigma)
-        )
-        gaussian_weight = gaussian_weight * same_chain_mask_chunk.reshape(
-            (1,) * prefix_ndim + (chunk_len, all_coord.shape[-2])
-        ).to(dtype=all_coord.dtype)
-        return (gaussian_weight.unsqueeze(dim=-1) * token_atom_delta).sum(dim=-2) / (
-            density_sigma * density_sigma
-        )
-
-    token_gradient_chunks = []
-    for start in range(0, n_token, chunk_size):
-        end = min(start + chunk_size, n_token)
-        center_chunk = token_center[..., start:end, :]
-        same_chain_mask_chunk = same_chain_atom_mask[start:end]
-        if use_checkpoint:
-            token_gradient_chunks.append(
-                checkpoint(
-                    _density_gradient_chunk,
-                    center_chunk,
-                    coord,
-                    same_chain_mask_chunk,
-                    use_reentrant=False,
-                )
-            )
-        else:
-            token_gradient_chunks.append(
-                _density_gradient_chunk(
-                    center_chunk=center_chunk,
-                    all_coord=coord,
-                    same_chain_mask_chunk=same_chain_mask_chunk,
-                )
-            )
-    token_gradient = torch.cat(token_gradient_chunks, dim=-2)
-    normal_strength = torch.linalg.vector_norm(token_gradient, dim=-1)
-    token_normal = token_gradient / normal_strength.clamp_min(eps).unsqueeze(dim=-1)
+    normal_strength, token_normal = _token_normals(
+        coord=coord,
+        atom_mask=atom_mask,
+        token_center=token_center,
+        token_asym_id=token_asym_id,
+        atom_to_token_idx=atom_to_token_idx,
+        chunk_size=chunk_size,
+        density_sigma=density_sigma,
+        use_checkpoint=use_checkpoint,
+        eps=eps,
+    )
 
     static_valid = center_valid & is_protein_token
     token_valid = static_valid.reshape((1,) * prefix_ndim + (n_token,)) & (
@@ -664,24 +757,12 @@ def compute_shape_complementarity_fields(
             valid_chunk=valid_chunk,
             cross_chain_chunk=cross_chain_chunk,
         )
-        partner_logits = -(token_pair_dist * token_pair_dist) / pool_temperature
-        partner_weight = _masked_softmax(
-            logits=partner_logits,
-            mask=pair_mask_chunk,
-            dim=-1,
-            eps=eps,
-        )
-        token_score_chunk = torch.sum(partner_weight * pair_score_chunk, dim=-1)
-        token_mask_chunk = pair_mask_chunk.any(dim=-1)
-        return torch.where(
-            token_mask_chunk,
-            token_score_chunk,
-            torch.zeros_like(token_score_chunk),
+        return _pool_token_score(
+            pair_score_chunk, pair_mask_chunk, token_pair_dist, pool_temperature, eps
         )
 
     for start in range(0, n_token, chunk_size):
         end = min(start + chunk_size, n_token)
-        chunk_len = end - start
         center_chunk = token_center[..., start:end, :]
         normal_chunk = token_normal[..., start:end, :]
         valid_chunk = token_valid[..., start:end]
@@ -724,20 +805,14 @@ def compute_shape_complementarity_fields(
                 valid_chunk=valid_chunk,
                 cross_chain_chunk=cross_chain_mask,
             )
-            partner_logits = -(token_pair_dist * token_pair_dist) / pool_temperature
-            partner_weight = _masked_softmax(
-                logits=partner_logits,
-                mask=pair_mask_chunk,
-                dim=-1,
-                eps=eps,
+            token_score_chunk = _pool_token_score(
+                pair_score_chunk,
+                pair_mask_chunk,
+                token_pair_dist,
+                pool_temperature,
+                eps,
             )
-            token_score_chunk = torch.sum(partner_weight * pair_score_chunk, dim=-1)
             token_mask_chunk = pair_mask_chunk.any(dim=-1)
-            token_score_chunk = torch.where(
-                token_mask_chunk,
-                token_score_chunk,
-                torch.zeros_like(token_score_chunk),
-            )
         token_score_chunks.append(token_score_chunk)
         token_mask_chunks.append(token_mask_chunk)
 
@@ -749,19 +824,7 @@ def compute_shape_complementarity_fields(
                 dim=(-2, -1)
             )
             pair_count = pair_count + detached_mask_float.sum(dim=(-2, -1))
-            flat_score = detached_score.reshape(flat_prefix_size, chunk_len * n_token)
-            flat_mask = detached_mask.reshape(flat_prefix_size, chunk_len * n_token)
-            for batch_idx in range(flat_prefix_size):
-                valid_values = flat_score[batch_idx][flat_mask[batch_idx]]
-                if valid_values.numel() == 0:
-                    continue
-                cur_topk = min(topk, valid_values.numel())
-                chunk_topk = torch.topk(valid_values, k=cur_topk).values
-                combined = torch.cat([topk_values[batch_idx], chunk_topk], dim=0)
-                topk_values[batch_idx] = torch.topk(
-                    combined,
-                    k=topk,
-                ).values
+            _update_pair_topk(topk_values, detached_score, detached_mask)
 
         if return_pair_map:
             pair_score_chunks.append(pair_score_chunk)

@@ -275,6 +275,8 @@ def cif_to_input_json(
     """
     parser = MMCIFParser(mmcif_file)
     atom_array = parser.get_structure(altloc, model=1, bond_lenth_threshold=None)
+    if atom_array is None:
+        raise ValueError("The file contains more than 1,000,000 atom_site rows")
 
     # remove HOH from entities
     atom_array = Filter.remove_water(atom_array)

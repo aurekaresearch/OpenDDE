@@ -9,6 +9,8 @@ import time
 from concurrent import futures
 from typing import Any, Optional
 
+from opendde.config.data import default_root_dir
+from opendde.config.dependency_url import SEARCH_DATABASE_URL
 from opendde.data.constants import RNA_CHAIN
 from opendde.data.msa.msa_utils import RawMsa
 from opendde.data.tools.search import (
@@ -20,8 +22,6 @@ from opendde.data.tools.search import (
 )
 from opendde.utils.download import download_from_url
 from opendde.utils.logger import get_logger
-from opendde.config.data import default_root_dir
-from opendde.config.dependency_url import SEARCH_DATABASE_URL
 
 logger = get_logger(__name__)
 
@@ -229,9 +229,7 @@ def run_rna_msa_search(
         logger.info(
             f"Downloading nt-rna database from {NT_SEARCH_DATABASE_URL} to {ntrna_database_path}"
         )
-        download_from_url(
-            NT_SEARCH_DATABASE_URL, ntrna_database_path, check_weight=False
-        )
+        download_from_url(NT_SEARCH_DATABASE_URL, ntrna_database_path)
 
     if rfam_database_path is None:
         _HOME_DIR = pathlib.Path(os.environ.get("OPENDDE_ROOT_DIR", default_root_dir()))
@@ -245,9 +243,7 @@ def run_rna_msa_search(
         logger.info(
             f"Downloading rfam database from {RFAM_SEARCH_DATABASE_URL} to {rfam_database_path}"
         )
-        download_from_url(
-            RFAM_SEARCH_DATABASE_URL, rfam_database_path, check_weight=False
-        )
+        download_from_url(RFAM_SEARCH_DATABASE_URL, rfam_database_path)
 
     if rna_central_database_path is None:
         _HOME_DIR = pathlib.Path(os.environ.get("OPENDDE_ROOT_DIR", default_root_dir()))
@@ -264,7 +260,6 @@ def run_rna_msa_search(
         download_from_url(
             RNACENTRAL_SEARCH_DATABASE_URL,
             rna_central_database_path,
-            check_weight=False,
         )
 
     logger.info("RNA MSA search start!")

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77.0.3"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,11 +7,11 @@ name = "opendde"
 dynamic = ["version"]
 description = "Open-Source Drug Design Engine"
 readme = "README.md"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.12,<3.15"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-OpenDDE-v2.md"]
 authors = [
-  { name = "Aureka AI Research", email = "ai@aureka.com" },
+  { name = "Aureka Biotechnologies", email = "ai@aureka.com" },
 ]
 keywords = [
   "alphafold3",
@@ -26,9 +26,9 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
   "Topic :: Scientific/Engineering :: Bio-Informatics",
   "Operating System :: POSIX :: Linux",
@@ -36,32 +36,30 @@ classifiers = [
 ]
 
 dependencies = [
-  "torch==2.7.1",
+  "torch>=2.12.0,<2.16",
   "click>=8.1.0",
   "scipy>=1.9.0",
   "ml_collections==1.1.0",
-  "tqdm==4.67.1",
-  "pandas==2.3.1",
-  "rdkit==2025.9.3",
-  "biopython==1.85",
-  "biotite==1.4.0",
-  "scikit-learn==1.7.1",
+  "tqdm==4.70.1",
+  "packaging>=24.0",
+  "pandas==3.1.0",
+  "PyYAML==6.0.3",
+  "rdkit>=2025.9.6",
+  "biopython==1.88",
+  "biotite==1.6.0",
+  "scikit-learn==1.9.1",
   "pydantic>=2.0.0",
-  "optree==0.17.0",
-  "numpy==2.4.1",
+  "optree==0.20.0",
+  "numpy==2.5.4",
   "networkx>=3.4.2",
-  "packaging>=23.2",
   "requests>=2.31.0",
+  "zstandard==0.25.0",
 ]
 
 [project.optional-dependencies]
 cpu = []
 gpu = [
-  "triton==3.3.1; platform_system == 'Linux' and platform_machine == 'x86_64'",
-  "cuequivariance==0.10.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
-  "cuequivariance-torch==0.10.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
-  "cuequivariance-ops-cu12==0.10.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
-  "cuequivariance-ops-torch-cu12==0.10.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "opendde-kernel>=1.0.0,<2; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
 
 [project.urls]
@@ -78,7 +76,7 @@ opendde = "runner.cli:opendde_cli"
 dev = [
   "pre-commit>=3.7",
   "pytest>=8",
-  "ruff>=0.16.3",
+  "ruff>=0.8.6",
 ]
 release = [
   "twine>=5.1",
@@ -108,7 +106,7 @@ markers = [
 
 [tool.ruff]
 line-length = 88
-target-version = "py311"
+target-version = "py312"
 exclude = [
   ".git",
   ".ruff_cache",
@@ -117,6 +115,5 @@ exclude = [
 ]
 
 [tool.ruff.lint]
-# Keep CI focused on high-confidence syntax and undefined-name checks while the
-# existing tree is gradually normalized.
-select = ["E9", "F63", "F7", "F82"]
+# Syntax errors, pyflakes (unused or undefined names) and import order.
+select = ["E9", "F", "I"]

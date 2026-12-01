@@ -95,11 +95,6 @@ def cleanup_device_memory(
         return
 
     if selected_device.type == "cuda" and torch.cuda.is_available():
-        # Cleanup may run after a failed CUDA operation, which leaves the
-        # context in a sticky error state where every CUDA call re-reports it.
-        # Keep the calls on separate error boundaries so a failed synchronize
-        # still lets the allocator release its blocks, but suppress failures
-        # only when the caller is already recovering from another error.
         _clear_accelerator_cache(
             synchronize=(
                 partial(torch.cuda.synchronize, device=selected_device)
@@ -129,7 +124,11 @@ def disable_cudnn_benchmark(device: torch.device | str | None = None):
 
 def cdist(a: torch.Tensor, b: torch.Tensor | None = None) -> torch.Tensor:
     """Use PyTorch's default distance compute-mode selection."""
-    return torch.cdist(a, b if b is not None else a)
+    # donot_use_mm_for_euclid_dist keeps the exact pairwise distance (the mm
+    # shortcut loses precision); the CPU cost difference is negligible here.
+    return torch.cdist(
+        a, b if b is not None else a, compute_mode="donot_use_mm_for_euclid_dist"
+    )
 
 
 def map_values_to_list(data, recursive=True):
@@ -201,7 +200,3 @@ def dict_to_tensor(feature_dict):
                 feature_dict[k] = feature_dict[k].to(torch.float32)
 
     return feature_dict
-
-
-def collate_fn_identity(x):
-    return x

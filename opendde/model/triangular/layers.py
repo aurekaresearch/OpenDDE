@@ -2,10 +2,9 @@
 # Copyright (c) 2026 Aureka AI Research
 # Copyright 2021 AlQuraishi Laboratory
 
-import contextlib
 import math
 import os
-import sys
+from contextlib import contextmanager
 from functools import partial
 from typing import Callable, List, Optional, Tuple, Union
 
@@ -54,9 +53,29 @@ def _calculate_fan(
     return f
 
 
+_SKIP_TRUNC_NORMAL_INIT = False
+
+
+@contextmanager
+def skip_weight_init():
+    """Leave truncated-normal weights uninitialised while a model is built.
+
+    Sampling them with scipy takes minutes for the full-size model; use this
+    only when a strict checkpoint load overwrites every weight right after.
+    """
+    global _SKIP_TRUNC_NORMAL_INIT
+    previous, _SKIP_TRUNC_NORMAL_INIT = _SKIP_TRUNC_NORMAL_INIT, True
+    try:
+        yield
+    finally:
+        _SKIP_TRUNC_NORMAL_INIT = previous
+
+
 def trunc_normal_init_(
     weights: torch.Tensor, scale: float = 1.0, fan: str = "fan_in"
 ) -> None:
+    if _SKIP_TRUNC_NORMAL_INIT:
+        return
     shape = weights.shape
     f = _calculate_fan(shape, fan)
     scale = scale / max(1, f)
@@ -94,37 +113,6 @@ def gating_init_(weights: torch.Tensor) -> None:
 
 def normal_init_(weights: torch.Tensor) -> None:
     torch.nn.init.kaiming_normal_(weights, nonlinearity="linear")
-
-
-@contextlib.contextmanager
-def skip_random_init():
-    """
-    Skips random weight initialization.
-
-    Skips the following initialization work:
-    * trunc_normal_init_ in opendde.model.triangular.layers
-    * trunc_normal_init_ in opendde.model.modules.primitives
-    * reset_parameters in torch.nn.Linear which includes kaiminig_uniform_
-    """
-
-    def _noop_init(*_args, **_kwargs):
-        pass
-
-    from opendde.model.modules import primitives
-
-    originals = [
-        (sys.modules[__name__], "trunc_normal_init_"),
-        (primitives, "trunc_normal_init_"),
-        (torch.nn.Linear, "reset_parameters"),
-    ]
-    saved = [(obj, attr, getattr(obj, attr)) for obj, attr in originals]
-    try:
-        for obj, attr in originals:
-            setattr(obj, attr, _noop_init)
-        yield
-    finally:
-        for obj, attr, value in saved:
-            setattr(obj, attr, value)
 
 
 class OpenfoldLinear(nn.Linear):
@@ -568,7 +556,6 @@ class OuterProductMean(nn.Module):
         m: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
         chunk_size: Optional[int] = None,
-        inplace_safe: bool = False,
     ) -> torch.Tensor:
         """
         Args:
@@ -608,10 +595,7 @@ class OuterProductMean(nn.Module):
         norm = norm + self.eps
 
         # [*, N_res, N_res, C_z]
-        if inplace_safe:
-            outer /= norm
-        else:
-            outer = outer / norm
+        outer = outer / norm
 
         return outer
 
@@ -620,10 +604,9 @@ class OuterProductMean(nn.Module):
         m: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
         chunk_size: Optional[int] = None,
-        inplace_safe: bool = False,
     ) -> torch.Tensor:
         if is_fp16_enabled():
             with disabled_autocast():
-                return self._forward(m.float(), mask, chunk_size, inplace_safe)
+                return self._forward(m.float(), mask, chunk_size)
         else:
-            return self._forward(m, mask, chunk_size, inplace_safe)
+            return self._forward(m, mask, chunk_size)

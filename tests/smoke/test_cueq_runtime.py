@@ -190,7 +190,7 @@ def clone_inputs(
 def build_block(args: argparse.Namespace, dtype, device):
     from opendde.model.modules.pairformer import PairformerBlock
 
-    dims = effective_pairformer_dims(args)
+    effective_pairformer_dims(args)  # rejects an invalid hidden_scale_up setting
 
     block = PairformerBlock(
         c_z=args.c_z,
@@ -385,7 +385,6 @@ def run_eval_dispatch_and_correctness(
                 pair_mask_torch,
                 triangle_multiplicative="torch",
                 triangle_attention="torch",
-                inplace_safe=False,
             )
             out_s_cueq, out_z_cueq = block_cueq(
                 s_cueq,
@@ -393,7 +392,6 @@ def run_eval_dispatch_and_correctness(
                 pair_mask_cueq,
                 triangle_multiplicative="cuequivariance",
                 triangle_attention="cuequivariance",
-                inplace_safe=False,
             )
 
     if counts["triangle_multiplicative_update"] < 2:
@@ -445,7 +443,6 @@ def benchmark_mode(
                     pair_mask_in,
                     triangle_multiplicative=triangle_multiplicative,
                     triangle_attention=triangle_attention,
-                    inplace_safe=False,
                 )
     torch.cuda.synchronize()
 
@@ -459,7 +456,6 @@ def benchmark_mode(
                     pair_mask_in,
                     triangle_multiplicative=triangle_multiplicative,
                     triangle_attention=triangle_attention,
-                    inplace_safe=False,
                 )
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
@@ -489,7 +485,6 @@ def run_profiler(args: argparse.Namespace, block, s, z, pair_mask) -> dict[str, 
                     pair_mask_in,
                     triangle_multiplicative="cuequivariance",
                     triangle_attention="cuequivariance",
-                    inplace_safe=False,
                 )
             torch.cuda.synchronize()
 

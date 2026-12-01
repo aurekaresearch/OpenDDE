@@ -3,8 +3,6 @@
 import torch
 import torch.nn as nn
 
-from opendde.distributed.foldcp.mesh import FoldCPProcessMesh
-from opendde.distributed.foldcp.pair_sharding import FoldCPPairShardSpec
 from opendde.model.modules.primitives import Linear
 
 
@@ -44,55 +42,3 @@ class DistogramHead(nn.Module):
         logits = self.linear(z)
         logits = logits + logits.transpose(-2, -3)
         return logits
-
-    def contact_probs_foldcp_local(
-        self,
-        z_pair_local: torch.Tensor,
-        z_pair_spec: FoldCPPairShardSpec,
-        mesh: FoldCPProcessMesh,
-        min_bin: float,
-        max_bin: float,
-        no_bins: int,
-        thres: float = 8.0,
-        gather_to_rank0_only: bool = False,
-    ) -> torch.Tensor | None:
-        from opendde.distributed.foldcp.distogram import (
-            distributed_distogram_contact_probs,
-        )
-
-        return distributed_distogram_contact_probs(
-            z_pair_local=z_pair_local,
-            z_pair_spec=z_pair_spec,
-            mesh=mesh,
-            linear=self.linear,
-            min_bin=min_bin,
-            max_bin=max_bin,
-            no_bins=no_bins,
-            thres=thres,
-            gather_to_rank0_only=gather_to_rank0_only,
-        )
-
-    def contact_probs_foldcp_from_full_pair(
-        self,
-        z_pair: torch.Tensor,
-        mesh: FoldCPProcessMesh,
-        min_bin: float,
-        max_bin: float,
-        no_bins: int,
-        thres: float = 8.0,
-        gather_to_rank0_only: bool = False,
-    ) -> torch.Tensor | None:
-        from opendde.distributed.foldcp.distogram import (
-            distributed_distogram_contact_probs_from_full_pair,
-        )
-
-        return distributed_distogram_contact_probs_from_full_pair(
-            z_pair=z_pair,
-            mesh=mesh,
-            linear=self.linear,
-            min_bin=min_bin,
-            max_bin=max_bin,
-            no_bins=no_bins,
-            thres=thres,
-            gather_to_rank0_only=gather_to_rank0_only,
-        )

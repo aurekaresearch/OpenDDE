@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Aureka AI Research
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from biotite.structure import AtomArray
 
 from opendde.data.msa.msa_featurizer import InferenceMSAFeaturizer
 from opendde.data.template.template_featurizer import InferenceTemplateFeaturizer
-
 
 PROTEIN_SEQUENCE = "ACDEF"
 EntitySpec = tuple[str, int]
@@ -95,14 +96,43 @@ def test_msa_feature_metadata_includes_ion(
 )
 def test_template_feature_metadata_includes_ion(
     entity_specs: tuple[EntitySpec, ...],
+    tmp_path,
 ) -> None:
     bioassembly, atom_array = _make_input(entity_specs)
 
-    features = InferenceTemplateFeaturizer.make_template_feature(
+    empty_features = InferenceTemplateFeaturizer.make_template_feature(
         bioassembly=bioassembly,
         atom_array=atom_array,
         use_template=False,
         online_template_featurizer=None,
+    )
+    assert empty_features == {}
+
+    template_hits = tmp_path / "hits.a3m"
+    template_hits.write_text(f">1abc_A\n{PROTEIN_SEQUENCE}\n", encoding="utf-8")
+    for entry in bioassembly:
+        if "proteinChain" in entry:
+            entry["proteinChain"]["templatesPath"] = str(template_hits)
+            break
+
+    n_res = len(PROTEIN_SEQUENCE)
+    hit = {
+        "template_aatype": np.arange(n_res, dtype=np.int32),
+        "template_all_atom_masks": np.ones((n_res, 37)),
+        "template_all_atom_positions": np.zeros((n_res, 37, 3)),
+        "template_domain_names": b"1abc_A",
+        "template_release_date": b"2020-01-01",
+        "template_sequence": PROTEIN_SEQUENCE.encode(),
+    }
+    online_template_featurizer = SimpleNamespace(
+        get_templates=lambda **_kwargs: (SimpleNamespace(features=[hit]), None)
+    )
+
+    features = InferenceTemplateFeaturizer.make_template_feature(
+        bioassembly=bioassembly,
+        atom_array=atom_array,
+        use_template=True,
+        online_template_featurizer=online_template_featurizer,
     )
 
     assert features["template_aatype"].shape[1] == len(atom_array)

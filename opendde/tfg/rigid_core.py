@@ -1,70 +1,94 @@
-"""rigid_core: ONE rigid-body refinement and ONE provable-shortlist search for both guidance modes.
+"""rigid_core: the rigid-body refinement and pose search of both guidance modes.
 
-The two modes (contact restraints, epitope "pocket") differ only in their contact term and in how candidate poses are
-generated; everything else - clash / severe-overlap evaluation (clash_field.ClashField), the backtracking acceptance rule,
-the search's error windows, shortlist and exact re-evaluation - is this file.
+The modes (contact pairs in rigid_contact, an epitope in epitope_guidance) differ only in
+their contact term and in how candidate poses are generated. The clash evaluation, the
+backtracking acceptance rule and the selection rule of the search are here.
 
-    refine(X0, ra, B, rb, term, iterations, gate=True) -> (X, accepted, info)
-    search(A, ra, B, rb, term, R, t, place, satisfied)  -> dict(best, best_energy, n_feasible, n_improving, entry_energy, entry_severe, stats)
+    refine(X0, ra, B, rb, term, iterations, accelerated) -> (X, accepted, info)
+    search(A, ra, B, rb, term, place, n_candidates, satisfied, transforms, accelerated) -> dict
+    dispatch(tag, kind, run, coords, core): picks the implementation for
+        sample_diffusion.guidance.rigid.core
 
-A `term` provides (X is [S,M,3] or [S,K,M,3], K proposals per sample):
-    D                    normaliser of the rigid step (P restraint pairs / K epitope groups)
-    energy(X)            -> (sum of squared violations [S,K], aux)
-    energy_grad(X)       -> (sum of squared violations [S], grad [S,M,3] (zeros + index_add of the pair forces), aux)
-    satisfied(aux)       -> bool [S]   (gate: a satisfied sample is never moved)
-    search_exact(X)      -> 0.5 * sum of squared violations [S], the dense implementation's own expression (exact re-evaluation)
-    fast_candidates(A, R_all, t_all, model) -> (E_term [S,NC] float64, W_term [S,NC] float64, zero [S,NC] bool)
-                         bound of the term for every candidate pose (NC = P + 1, the last one is the entry pose, R = I, t = 0)
-Two implementations: PairTerm (contact mode) and GroupMinTerm (pocket mode; fused kernel group_contact).
+Each runs in one of two implementations:
+    torch        any device. Clash terms from clash_grid (a cell grid of the fixed group
+                 and exact pair lists); the search evaluates every candidate whose
+                 contact energy alone does not already rule it out.
+    accelerated  CUDA with Triton. Clash terms from the clash_field kernel; the search
+                 shortlists candidates with provable error windows
+                 (pose_search_kernel) and re-evaluates the shortlist exactly.
 
-Semantics (both modes, identical to the dense implementations in rigid_contact and epitope_guidance):
-    overlap = relu(0.85 (ra+rb) - d), severe: d < 0.75 (ra+rb);   refine energy 0.5 * (sum viol^2 + 20 sum overlap^2),
-    search energy 0.5 * sum viol^2 + 10 * sum overlap^2;  rigid step: translation -0.2 sum(grad)/D clipped to 0.5 A,
-    rotation -0.15 M/D solve(inertia + 1e-3 I, torque) clipped to 0.03 rad, 10 halvings 0.5^b evaluated in one launch, the first
-    accepted wins; accept iff not satisfied, no new severe pair, max depth <= depth + 1e-6, energy < energy - 1e-7; stop when no
-    sample moved; the final pose must not have a severe pair that the entry pose did not have (RuntimeError otherwise).
-    Search: a candidate with a severe pair is dropped; the running best starts at the exact entry energy (inf if the entry pose is
-    severe); a candidate wins iff energy < running best (strict; equal energies keep the first index); satisfied samples are skipped.
+A term provides (X is [S,M,3] or [S,K,M,3], K poses per sample):
+    D                    normaliser of the rigid step (P pairs / k epitope residues)
+    energy(X)            -> (sum of squared violations [S(,K)], aux)
+    energy_grad(X)       -> (sum of squared violations [S], grad [S,M,3], aux)
+    satisfied(aux)       -> bool [S]: a satisfied sample is never moved
+    search_exact(X)      -> 0.5 * sum of squared violations [S(,K)]
+    fast_candidates(A, R_all, t_all, model): bounds for the accelerated search
 
-Numerical tier: the clash terms come from the cell-list kernel (float64 accumulation, per-pair arithmetic bit-matched to
-torch.cdist), the contact terms are bit-identical to the dense implementation's (fused group kernel / plain torch for pairs);
-decisions equal the dense implementation's unless its own fp32 rounding is within ~1e-7 relative of a decision margin.
-The search shortlist is provable for any fp32 program within the error model (_Model); the exact re-evaluation of the shortlist
-uses the mode's own candidate construction (`place(p)`) and these kernels.
+Semantics (both implementations):
+    overlap = relu(0.85 (ra + rb) - d), severe: d < 0.75 (ra + rb);
+    refine energy 0.5 * (sum viol^2 + 20 sum overlap^2), search energy 0.5 * sum viol^2
+    + 10 sum overlap^2; rigid step: translation -0.2 sum(grad) / D clipped to 0.5 A,
+    rotation -0.15 M / D solve(inertia + 1e-3 I, torque) clipped to 0.03 rad, 10
+    halvings 0.5^b of which the first accepted wins; accept iff not satisfied, no new
+    severe pair, max depth <= depth + 1e-6 and energy < energy - 1e-7; stop when no
+    sample moved; the final pose must not have a severe pair the entry pose did not have
+    (RuntimeError otherwise). Search: a candidate with a severe pair is dropped; the
+    running best starts at the entry energy (inf if the entry pose is severe); the
+    winner is the first candidate of the lowest energy below it; satisfied samples are
+    skipped.
+
+The two implementations agree up to fp32 rounding in the sums: the per-pair distances
+use the same arithmetic, the accumulation order differs.
 """
 
+import contextlib
+import importlib.util
 import math
+import time
+
 import torch
-import triton
 
-from opendde.tfg import clash_field as fr
-from opendde.tfg import pose_search_kernel as psk
-from opendde.tfg import group_contact as fg
+from opendde.tfg import clash_grid
+from opendde.utils.logger import get_logger
 
-SOFT = 0.85
-HARD = 0.75
+logger = get_logger(__name__)
+
+SOFT = clash_grid.SOFT
+HARD = clash_grid.HARD
 W_REFINE = 20.0
 W_SEARCH = 10.0
-TARGET = 4.5
-GATE = 5.0
-_U = 2.0**-24
-_STATS = {}
-_CDIST_ORDER = {"checked": False, "matches": None}
+TARGET = 4.5  # epitope: the energy pulls each counted residue to within TARGET
+GATE = 5.0  # epitope: a residue is reached within GATE
 
 
-def cdist_order_ok():
-    """True iff this torch build's cdist(donot_use_mm) reduces squares in the order the kernels reproduce (checked once)."""
-    if not _CDIST_ORDER["checked"]:
-        _CDIST_ORDER["matches"] = bool(fr.cdist_order_matches())
-        _CDIST_ORDER["checked"] = True
-    return _CDIST_ORDER["matches"]
+@contextlib.contextmanager
+def tf32_off():
+    """Run without TF32 matmul. Rigid moves are judged against hard distance gates, and
+    TF32 (about 1e-3 relative error) is too coarse for them; the accelerated
+    implementation also runs only without it. Usable as a decorator."""
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
 
 
-# ======================================================================================================================
+def triton_available():
+    """True when Triton can be imported (it is absent on CPU-only and MPS installs)."""
+    try:
+        return importlib.util.find_spec("triton") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+# ======================================================================================
 # terms
-# ======================================================================================================================
+# ======================================================================================
 class PairTerm:
-    """Contact mode: P atom pairs (moving atom ma[i], fixed atom fb[i]) with distance windows [lower_i, upper_i]."""
+    """Contact mode: P atom pairs (moving atom ma[i], fixed atom fb[i]) with distance
+    windows [lower_i, upper_i]."""
 
     def __init__(self, fixed, ma, fb, lower, upper, tol=1e-6):
         self.fixed = fixed.float()
@@ -75,10 +99,12 @@ class PairTerm:
         self.tol = tol
         self.D = int(self.ma.numel())
 
+    def _anchor(self, X):
+        fixed = self.fixed[:, self.fb]
+        return fixed if X.dim() == 3 else fixed[:, None]
+
     def _pair(self, X):
-        pair_vec = X[..., self.ma, :] - (
-            self.fixed[:, self.fb] if X.dim() == 3 else self.fixed[:, None, self.fb]
-        )
+        pair_vec = X[..., self.ma, :] - self._anchor(X)
         pair_d = torch.linalg.vector_norm(pair_vec, dim=-1).clamp_min(1e-6)
         violation = torch.relu(pair_d - self.upper) - torch.relu(self.lower - pair_d)
         return pair_vec, pair_d, violation
@@ -103,7 +129,7 @@ class PairTerm:
         ).all(-1)
 
     def search_exact(self, X):
-        d = torch.linalg.vector_norm(X[:, self.ma] - self.fixed[:, self.fb], dim=-1)
+        d = torch.linalg.vector_norm(X[..., self.ma, :] - self._anchor(X), dim=-1)
         err = torch.relu(d - self.upper) + torch.relu(self.lower - d)
         return 0.5 * err.square().sum(-1)
 
@@ -124,16 +150,40 @@ class PairTerm:
         zero = ((dpair >= lo64 + dl) & (dpair <= up64 - dl)).all(-1)
         return E, W, zero
 
-    def describe(self, pair_d):
-        return pair_d.mean(-1)
+
+def group_min_distance(A, B, inst_of_pose, grp, para):
+    """Per pose q and epitope group g: the smallest distance from an atom of the group
+    (grp [n,m], -1 padded, into B[inst_of_pose[q]]) to a probe atom A[q, para], and the
+    (group slot, probe slot) that attains it, first index among equal values.
+    group_contact.group_min_distance_fast returns the same values from a Triton kernel."""
+    Q, n, m = A.shape[0], grp.shape[0], grp.shape[1]
+    valid = grp >= 0
+    B_inst = B[inst_of_pose.long()]
+    gp = B_inst[:, grp.clamp_min(0).reshape(-1)].reshape(Q, n, m, 3)
+    dist = torch.cdist(
+        gp.reshape(Q, n * m, 3), A[:, para], compute_mode="donot_use_mm_for_euclid_dist"
+    ).reshape(Q, n, m, -1)
+    dist = dist.masked_fill(~valid[None, :, :, None], float("inf"))
+    dmin, arg = dist.reshape(Q, n, -1).min(-1)
+    P = para.numel()
+    return dmin, arg // P, arg % P
+
+
+def group_contact_terms(d, k):
+    """Energy 0.5 * sum relu(d - TARGET)^2 over the k smallest group distances d [.., n]
+    (stable sort, so ties keep the row order), the violation of each and its group."""
+    ordered, order = torch.sort(d, dim=-1, stable=True)
+    violation = torch.relu(ordered[..., :k] - TARGET)
+    return 0.5 * violation.square().sum(-1), violation, order[..., :k]
 
 
 class GroupMinTerm:
-    """Pocket mode: n groups of fixed atoms (grp [n,m] long, -1 padded); d_g = min distance from any atom of group g to any probe
-    atom A[para]; energy over the k closest groups: 0.5 * sum relu(d_g - TARGET)^2; satisfied iff #(d_g <= GATE) >= k."""
+    """Epitope mode: n groups of fixed atoms (grp [n,m] long, -1 padded); d_g = min distance
+    from any atom of group g to any probe atom A[para]; energy over the k closest groups:
+    0.5 * sum relu(d_g - TARGET)^2; satisfied iff #(d_g <= GATE) >= k."""
 
-    def __init__(self, fixed, grp, para, k, dense=False):
-        self.fixed = fixed.float().contiguous()
+    def __init__(self, fixed, grp, para, k, accelerated=False):
+        self.fixed = fixed.contiguous()
         self.grp = grp.long()
         self.para = para.long()
         self.k = int(k)
@@ -141,7 +191,7 @@ class GroupMinTerm:
         self.gflat = self.grp[self.valid]
         self.gslot = torch.nonzero(self.valid)
         self.D = self.k
-        self.dense = dense
+        self.accelerated = accelerated
         self._inst = {}
 
     def _inst_of_pose(self, S, K):
@@ -153,11 +203,14 @@ class GroupMinTerm:
         return self._inst[key]
 
     def distances(self, X):
-        """X [S,M,3] or [S,K,M,3] -> d [S(,K),n], a_slot, p_slot (bit-identical to the dense implementation)."""
+        """X [S,M,3] or [S,K,M,3] -> d [S(,K),n], group slot, probe slot."""
         K = 1 if X.dim() == 3 else X.shape[1]
         S = X.shape[0]
         M = X.shape[-2]
-        fn = fg.group_min_distance_dense if self.dense else fg.group_min_distance_fast
+        if self.accelerated:
+            from opendde.tfg.group_contact import group_min_distance_fast as fn
+        else:
+            fn = group_min_distance
         d, a, p = fn(
             X.reshape(S * K, M, 3),
             self.fixed,
@@ -176,9 +229,12 @@ class GroupMinTerm:
         return violation.square().sum(-1), d
 
     def energy_grad(self, X):
+        """Every counted group pulls its nearest probe atom towards its own nearest atom
+        with the force relu(d - TARGET) along the pair; groups sharing a probe atom add
+        up."""
         S, M, _ = X.shape
         d, a_slot, p_slot = self.distances(X)
-        _, violation, top = fg.contact_terms(d, self.k)
+        _, violation, top = group_contact_terms(d, self.k)
         rows = torch.arange(S, device=X.device)[:, None].expand(-1, self.k)
         fa = self.fixed[rows, self.grp.clamp_min(0)[top, a_slot.gather(1, top)]]
         mp = self.para[p_slot.gather(1, top)]
@@ -192,16 +248,18 @@ class GroupMinTerm:
         return violation.square().sum(-1), grad, d
 
     def satisfied(self, d):
-        return (d <= GATE).sum(-1) >= self.k
+        return self.reached(d) >= self.k
 
     def reached(self, d):
         return (d <= GATE).sum(-1)
 
     def search_exact(self, X):
         d, _, _ = self.distances(X)
-        return fg.contact_terms(d, self.k)[0]
+        return group_contact_terms(d, self.k)[0]
 
     def fast_candidates(self, A, R_all, t_all, model):
+        from opendde.tfg.group_contact import candidate_group_nn
+
         S, NC = R_all.shape[0], R_all.shape[1]
         n, m = self.grp.shape
         G = int(self.gflat.numel())
@@ -213,7 +271,7 @@ class GroupMinTerm:
             if G > 0
             else torch.zeros(S, 1, 3, device=dev)
         )
-        dG = fg.candidate_group_nn(
+        dG = candidate_group_nn(
             A_sub, R_all.reshape(S * NC, 9), t_all.reshape(S * NC, 3), Qpts
         )  # [S*NC, G]
         dgm = torch.full((S * NC, n, m), inf, device=dev)
@@ -234,13 +292,210 @@ class GroupMinTerm:
         )  # inf (a fully padded group among the k smallest) is exact
         return E.view(S, NC), W.view(S, NC), zero.view(S, NC)
 
-    def describe(self, d):
-        return self.reached(d)
+
+def _clash_field(B, rb, ra, X0, accelerated):
+    if accelerated:
+        from opendde.tfg.clash_field import ClashField
+
+        return ClashField(B, rb, ra, X0, block=32, warps=1)
+    return clash_grid.GridClashField(B, rb, ra)
 
 
-# ======================================================================================================================
-# error model of the search (two-sided: the kernel's in-register placement vs the mode's placement by two bmm + add)
-# ======================================================================================================================
+# ======================================================================================
+# refinement
+# ======================================================================================
+@torch.no_grad()
+def refine(X0, ra, B, rb, term, iterations=40, accelerated=False, n_backtrack=10):
+    """X0 [S,M,3], ra [M], B [S,N,3], rb [N]. Returns (X [S,M,3] in X0's dtype, accepted
+    [S] long, info dict with first_energy / final_energy [S] fp32, aux_first / aux_final
+    (the term's aux), early_out bool)."""
+    S, M, _ = X0.shape
+    dev = X0.device
+    D = term.D
+    identity = torch.eye(3, device=dev).expand(S, 3, 3)
+    moving = X0.clone().float()
+    fixed = B.float()
+    field = _clash_field(fixed, rb.float(), ra.float(), moving, accelerated)
+    K = n_backtrack
+    scales = torch.tensor([0.5**b for b in range(K)], device=dev, dtype=torch.float32)
+
+    def evaluate(x):
+        vsum, aux = term.energy(x[:, None])
+        ce, _, _, _ = field.run(x[:, None], None, with_grad=False)
+        return 0.5 * (vsum[:, 0] + W_REFINE * ce[:, 0]), aux[:, 0]
+
+    first_energy, aux_first = evaluate(moving)
+    accepted = torch.zeros(S, dtype=torch.long, device=dev)
+    if bool(term.satisfied(aux_first).all()):
+        # no sample can move (accept requires ~satisfied)
+        return (
+            moving.to(X0.dtype),
+            accepted,
+            dict(
+                first_energy=first_energy,
+                final_energy=first_energy,
+                aux_first=aux_first,
+                aux_final=aux_first,
+                early_out=True,
+            ),
+        )
+    for _ in range(iterations):
+        vsum, grad_t, aux = term.energy_grad(moving)
+        ce, depth, _, grad = field.run(moving[:, None], None, with_grad=True)
+        ce = ce[:, 0]
+        depth = depth[:, 0]
+        grad = grad[:, 0] + grad_t
+        energy = 0.5 * (vsum + W_REFINE * ce)
+        satisfied = term.satisfied(aux)
+        center = moving.mean(1, keepdim=True)
+        centered = moving - center
+        translation = -0.2 * grad.sum(1) / D
+        translation *= 0.5 / torch.linalg.vector_norm(
+            translation, dim=-1, keepdim=True
+        ).clamp_min(0.5)
+        torque = torch.linalg.cross(centered, grad, dim=-1).sum(1)
+        inertia = centered.square().sum((1, 2))[:, None, None] * identity - torch.bmm(
+            centered.transpose(1, 2), centered
+        )
+        rotation = (
+            -0.15
+            * M
+            / D
+            * torch.linalg.solve(inertia + 1e-3 * identity, torque[..., None]).squeeze(
+                -1
+            )
+        )
+        rotation *= 0.03 / torch.linalg.vector_norm(
+            rotation, dim=-1, keepdim=True
+        ).clamp_min(0.03)
+        matrix = torch.linalg.matrix_exp(
+            clash_grid.skew_matrix(rotation[:, None] * scales[None, :, None])
+        )  # [S,K,3,3]
+        proposal = torch.bmm(
+            centered[:, None].expand(-1, K, -1, -1).reshape(S * K, M, 3),
+            matrix.transpose(-1, -2).reshape(S * K, 3, 3),
+        ).view(S, K, M, 3)
+        proposal = (
+            proposal
+            + center[:, None]
+            + (translation[:, None, None] * scales[None, :, None, None])
+        )
+        vsum_k, _ = term.energy(proposal)
+        ce_k, depth_k, new_k, _ = field.run(proposal, moving, with_grad=False)
+        new_energy = 0.5 * (vsum_k + W_REFINE * ce_k)  # [S,K]
+        accept_k = (
+            (~satisfied)[:, None]
+            & ~new_k
+            & (depth_k <= depth[:, None] + 1e-6)
+            & (new_energy < energy[:, None] - 1e-7)
+        )
+        found = accept_k.any(1)
+        if not bool(found.any()):
+            break
+        first = torch.argmax(accept_k.to(torch.int8), dim=1)
+        chosen = proposal[torch.arange(S, device=dev), first]
+        moving = torch.where(found[:, None, None], chosen, moving)
+        accepted += found.long()
+    _, _, new_final, _ = field.run(moving[:, None], X0.float(), with_grad=False)
+    if bool(new_final.any()):
+        raise RuntimeError("rigid refinement introduced a severe interchain clash")
+    final_energy, aux_final = evaluate(moving)
+    return (
+        moving.to(X0.dtype),
+        accepted,
+        dict(
+            first_energy=first_energy,
+            final_energy=final_energy,
+            aux_first=aux_first,
+            aux_final=aux_final,
+            early_out=False,
+        ),
+    )
+
+
+# ======================================================================================
+# search
+# ======================================================================================
+@torch.no_grad()
+def search(
+    A,
+    ra,
+    B,
+    rb,
+    term,
+    place,
+    n_candidates,
+    satisfied,
+    transforms=None,
+    accelerated=False,
+):
+    """A [S,M,3] entry pose; place(p) -> X [S,M,3] the mode's construction of candidate p
+    (0 <= p < n_candidates) for every sample; satisfied [S] bool: samples left
+    untouched; transforms() -> (R [S,P,3,3], t [S,P,3]) with X_p = R_p a + t_p up to
+    rounding, needed by the accelerated implementation only.
+
+    Returns dict(best Long[S] (-1: keep the entry pose), best_energy fp32[S] (the entry
+    energy, inf if severe, when best = -1), entry_energy fp32[S], entry_severe bool[S],
+    stats dict of counters for the log)."""
+    if accelerated:
+        R, t = transforms()
+        return _search_shortlist(A, ra, B, rb, term, R, t, place, satisfied)
+    return _search_torch(A, ra, B, rb, term, place, n_candidates, satisfied)
+
+
+@torch.no_grad()
+def _search_torch(A, ra, B, rb, term, place, n_candidates, satisfied, batch=16):
+    """Every candidate in order of p, batch by batch. The contact energy is a lower bound
+    of a candidate's energy, so a candidate whose contact energy is not below the best
+    energy found so far can neither win nor tie an earlier candidate and its clash terms
+    are not computed."""
+    A = A.float()
+    S, M, _ = A.shape
+    dev = A.device
+    field = clash_grid.GridClashField(B.float(), rb.float(), ra.float())
+    samples = torch.arange(S, device=dev)
+    ce, depth, _, _ = field.terms(A, samples)
+    entry_e = term.search_exact(A) + W_SEARCH * ce
+    entry_sev = depth > 0
+    best_e = torch.where(entry_sev, torch.full_like(entry_e, float("inf")), entry_e)
+    best = torch.full((S,), -1, dtype=torch.long, device=dev)
+    open_ = ~satisfied.to(dev)
+    evaluated = torch.zeros(S, dtype=torch.long, device=dev)
+    feasible = torch.zeros(S, dtype=torch.long, device=dev)
+    for start in range(0, n_candidates if bool(open_.any()) else 0, batch):
+        stop = min(start + batch, n_candidates)
+        X = torch.stack([place(p).float() for p in range(start, stop)], 1)
+        contact = term.search_exact(X)  # [S, Bc]
+        live = open_[:, None] & (contact < best_e[:, None])
+        energy = torch.full_like(contact, float("inf"))
+        if bool(live.any()):
+            s_idx, c_idx = torch.nonzero(live, as_tuple=True)
+            ce, depth, _, _ = field.terms(X[s_idx, c_idx], s_idx)
+            ok = depth <= 0
+            energy[s_idx[ok], c_idx[ok]] = (
+                contact[s_idx[ok], c_idx[ok]] + W_SEARCH * ce[ok]
+            )
+            evaluated += live.sum(1)
+            feasible.index_add_(0, s_idx, ok.long())
+        low, arg = energy.min(1)  # the first index of the minimum
+        take = low < best_e
+        best = torch.where(take, start + arg, best)
+        best_e = torch.where(take, low, best_e)
+    stats = dict(evaluated=evaluated.tolist(), feasible=feasible.tolist())
+    return {
+        "best": best,
+        "best_energy": best_e,
+        "entry_energy": entry_e,
+        "entry_severe": entry_sev,
+        "stats": stats,
+    }
+
+
+# error model of the accelerated search (two-sided: the kernel's in-register placement vs
+# the mode's placement by two bmm + add)
+_U = 2.0**-24
+
+
 class _Model:
     def __init__(self, A, R, t, ra, rb, h):
         amax = float(A.norm(dim=-1).max())
@@ -287,154 +542,18 @@ class _Model:
         )
 
 
-# ======================================================================================================================
-# refinement
-# ======================================================================================================================
 @torch.no_grad()
-def refine(
-    X0,
-    ra,
-    B,
-    rb,
-    term,
-    iterations=40,
-    gate=True,
-    n_backtrack=10,
-    block=32,
-    warps=1,
-):
-    """X0 [S,M,3], ra [M], B [S,N,3], rb [N].  Returns (X [S,M,3] in X0's dtype, accepted [S] long, info dict with
-    first_energy / final_energy [S] fp32, aux_first / aux_final (term aux: pair distances or group distances), early_out bool)."""
-    if not cdist_order_ok():
-        raise RuntimeError(
-            "torch.cdist reduction order differs from the one the kernels reproduce; dense path"
-        )
-    S, M, _ = X0.shape
-    dev = X0.device
-    D = term.D
-    identity = torch.eye(3, device=dev).expand(S, 3, 3)
-    moving = X0.clone().float()
-    fixed = B.float()
-    ra = ra.float()
-    rb = rb.float()
-    field = fr.ClashField(fixed, rb, ra, moving, block=block, warps=warps)
-    K = n_backtrack
-    scales = torch.tensor([0.5**b for b in range(K)], device=dev, dtype=torch.float32)
-
-    def evaluate(x):
-        vsum, aux = term.energy(x[:, None])
-        ce, depth, _, _ = field.run(x[:, None], None, with_grad=False)
-        return 0.5 * (vsum[:, 0] + W_REFINE * ce[:, 0]), aux[:, 0] if torch.is_tensor(
-            aux
-        ) else aux
-
-    first_energy, aux_first = evaluate(moving)
-    accepted = torch.zeros(S, dtype=torch.long, device=dev)
-    if gate and bool(term.satisfied(aux_first).all()):
-        # exact early-out: no sample can move (accept requires ~satisfied), the loop would return X0 unchanged
-        return (
-            moving.to(X0.dtype),
-            accepted,
-            dict(
-                first_energy=first_energy,
-                final_energy=first_energy,
-                aux_first=aux_first,
-                aux_final=aux_first,
-                early_out=True,
-            ),
-        )
-    for _ in range(iterations):
-        vsum, grad_t, aux = term.energy_grad(moving)
-        ce, depth, _, grad = field.run(moving[:, None], None, with_grad=True)
-        ce = ce[:, 0]
-        depth = depth[:, 0]
-        grad = grad[:, 0] + grad_t
-        energy = 0.5 * (vsum + W_REFINE * ce)
-        satisfied = (
-            term.satisfied(aux)
-            if gate
-            else torch.zeros(S, dtype=torch.bool, device=dev)
-        )
-        center = moving.mean(1, keepdim=True)
-        centered = moving - center
-        translation = -0.2 * grad.sum(1) / D
-        translation *= 0.5 / torch.linalg.vector_norm(
-            translation, dim=-1, keepdim=True
-        ).clamp_min(0.5)
-        torque = torch.linalg.cross(centered, grad, dim=-1).sum(1)
-        inertia = centered.square().sum((1, 2))[:, None, None] * identity - torch.bmm(
-            centered.transpose(1, 2), centered
-        )
-        rotation = (
-            -0.15
-            * M
-            / D
-            * torch.linalg.solve(inertia + 1e-3 * identity, torque[..., None]).squeeze(
-                -1
-            )
-        )
-        rotation *= 0.03 / torch.linalg.vector_norm(
-            rotation, dim=-1, keepdim=True
-        ).clamp_min(0.03)
-        matrix = torch.linalg.matrix_exp(
-            fr.skew_matrix(rotation[:, None] * scales[None, :, None])
-        )  # [S,K,3,3]
-        proposal = torch.bmm(
-            centered[:, None].expand(-1, K, -1, -1).reshape(S * K, M, 3),
-            matrix.transpose(-1, -2).reshape(S * K, 3, 3),
-        ).view(S, K, M, 3)
-        proposal = (
-            proposal
-            + center[:, None]
-            + (translation[:, None, None] * scales[None, :, None, None])
-        )
-        vsum_k, _ = term.energy(proposal)
-        ce_k, depth_k, new_k, _ = field.run(proposal, moving, with_grad=False)
-        new_energy = 0.5 * (vsum_k + W_REFINE * ce_k)  # [S,K]
-        accept_k = (
-            (~satisfied)[:, None]
-            & ~new_k
-            & (depth_k <= depth[:, None] + 1e-6)
-            & (new_energy < energy[:, None] - 1e-7)
-        )
-        found = accept_k.any(1)
-        if not bool(found.any()):
-            break
-        first = torch.argmax(accept_k.to(torch.int8), dim=1)
-        chosen = proposal[torch.arange(S, device=dev), first]
-        moving = torch.where(found[:, None, None], chosen, moving)
-        accepted += found.long()
-    _, _, new_final, _ = field.run(moving[:, None], X0.float(), with_grad=False)
-    if bool(new_final.any()):
-        raise RuntimeError("rigid refinement introduced a severe interchain clash")
-    final_energy, aux_final = evaluate(moving)
-    return (
-        moving.to(X0.dtype),
-        accepted,
-        dict(
-            first_energy=first_energy,
-            final_energy=final_energy,
-            aux_first=aux_first,
-            aux_final=aux_final,
-            early_out=False,
-        ),
-    )
-
-
-# ======================================================================================================================
-# search
-# ======================================================================================================================
-@torch.no_grad()
-def search(A, ra, B, rb, term, R, t, place, satisfied, block=128, warps=1):
+def _search_shortlist(A, ra, B, rb, term, R, t, place, satisfied, block=128, warps=1):
     """A [S,M,3] entry pose, R [S,P,3,3], t [S,P,3] the candidate transforms (X_p = R_p a + t_p up to rounding), place(p) -> X [S,M,3]
     the mode's own construction of candidate p for every sample (used for the exact re-evaluation and by the caller for the winner),
     satisfied [S] bool: samples that are left untouched (best = -1).
     Returns dict(best Long[S] (-1: keep the entry pose), best_energy fp32[S] (exact; the entry energy, inf if severe, when best = -1),
     entry_energy fp32[S] (exact, raw), entry_severe bool[S], n_feasible, n_improving Long[S] (fast-table counts, logging), stats)."""
-    if not cdist_order_ok():
-        raise RuntimeError(
-            "torch.cdist reduction order differs from the one the kernels reproduce; dense path"
-        )
+    import triton
+
+    from opendde.tfg import clash_field as fr
+    from opendde.tfg import pose_search_kernel as psk
+
     A = A.contiguous().float()
     B = B.contiguous().float()
     ra = ra.contiguous().float()
@@ -603,23 +722,83 @@ def search(A, ra, B, rb, term, R, t, place, satisfied, block=128, warps=1):
         before = torch.minimum(before, torch.full_like(before, cur))
         nimp[s] = int((Es[:P] < before).sum())
     stats["cache"] = len(cache) - 1
-    _STATS.clear()
-    _STATS.update(stats)
+    stats["feasible"] = nfeas.tolist()
+    stats["improving"] = nimp.tolist()
     return {
         "best": best.to(dev),
         "best_energy": best_e.to(dev),
         "entry_energy": entry_e.to(dev),
         "entry_severe": entry_sev.to(dev),
-        "n_feasible": nfeas.to(dev),
-        "n_improving": nimp.to(dev),
         "stats": stats,
     }
 
 
-def mode():
-    """OPENDDE_RIGID_CORE: off (dense implementation), on (this core, dense fallback on any exception), check (both; the dense
-    result is returned and the differences are logged). The dispatchers read it through rigid_contact.rigid_core_mode, which does not
-    import Triton."""
-    from opendde.tfg.rigid_contact import rigid_core_mode
+# ======================================================================================
+# choice of implementation
+# ======================================================================================
+_CDIST_ORDER = {}
+_REASONS_SEEN = set()
 
-    return rigid_core_mode()
+
+def _unsupported(coords):
+    """None when the accelerated implementation may run on coords, otherwise the reason."""
+    if not coords.is_cuda:
+        return "coordinates are not on a CUDA device"
+    if not triton_available():
+        return "Triton is not installed"
+    if coords.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return "unsupported dtype %s" % coords.dtype
+    if torch.backends.cuda.matmul.allow_tf32:
+        return "TF32 matmul is enabled"
+    if "matches" not in _CDIST_ORDER:
+        _CDIST_ORDER["matches"] = clash_grid.cdist_order_matches(coords.device)
+    if not _CDIST_ORDER["matches"]:
+        return "torch.cdist reduces in an order the kernels do not reproduce"
+    return None
+
+
+def dispatch(tag, kind, run, coords, core):
+    """``run(accelerated)`` in the implementation ``core``
+    (sample_diffusion.guidance.rigid.core) selects:
+
+        auto   accelerated when supported, otherwise torch (default)
+        off    torch only
+        on     as auto, but a warning names the reason the accelerated implementation
+               cannot be used; torch on any exception
+        check  both on the same input; the torch result is returned and the
+               differences are logged ("<tag> core parity")
+    """
+    if core == "off":
+        return run(False)
+    reason = _unsupported(coords)
+    if reason is not None:
+        if reason not in _REASONS_SEEN:
+            _REASONS_SEEN.add(reason)
+            log = logger.info if core == "auto" else logger.warning
+            log("%s accelerated core not used (%s); torch %s", tag, reason, kind)
+        return run(False)
+    try:
+        t0 = time.time()
+        out = run(True)
+        torch.cuda.synchronize()
+        t_fast = time.time() - t0
+    except Exception as exc:  # noqa: BLE001  the torch implementation runs anywhere
+        logger.warning("%s accelerated %s failed (%r); torch fallback", tag, kind, exc)
+        return run(False)
+    if core in ("auto", "on"):
+        return out
+    t0 = time.time()
+    ref = run(False)
+    torch.cuda.synchronize()
+    logger.info(
+        "%s core parity %s max_abs_dX=%s moved_fast=%s moved_torch=%s "
+        "t_fast=%.3fs t_torch=%.3fs",
+        tag,
+        kind,
+        (out.float() - ref.float()).abs().flatten(1).amax(-1).tolist(),
+        ((out.float() - coords.float()).abs().flatten(1).amax(-1) > 0).tolist(),
+        ((ref.float() - coords.float()).abs().flatten(1).amax(-1) > 0).tolist(),
+        t_fast,
+        time.time() - t0,
+    )
+    return ref

@@ -5,5 +5,7 @@ This code provides a modular guidance engine that can be plugged into
 `opendde.model.generator.sample_diffusion`.
 """
 
-from .config import Schedule, TFGConfig, parse_tfg_config, schedule_from_cfg
+from .config import parse_tfg_config
 from .engine import TFGEngine
+
+__all__ = ["TFGEngine", "parse_tfg_config"]

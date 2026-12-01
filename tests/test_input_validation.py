@@ -5,8 +5,8 @@ import pytest
 import torch
 from biotite.structure import Atom, AtomArray
 
-from opendde.data.inference.json_parser import build_polymer
 from opendde.data.inference import json_to_feature
+from opendde.data.inference.json_parser import build_polymer
 from opendde.data.msa.msa_utils import map_to_standard
 
 

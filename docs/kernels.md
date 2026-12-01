@@ -33,34 +33,41 @@ Both triangle attention and triangle multiplication support:
 CLI flags:
 
 ```bash
-opendde pred \
+python runner/batch_inference.py pred \
   --triatt_kernel auto \
   --trimul_kernel auto
 ```
 
-### Multi-GPU Fold-CP limitation
+## OpenDDE-Kernel (optional)
 
-The current official cuEquivariance release does not support OpenDDE's
-distributed Fold-CP path. Multi-GPU inference must therefore select the
-PyTorch triangle implementations:
+When [`opendde-kernel`](https://github.com/aurekaresearch/OpenDDE-Kernel) is
+installed alongside OpenDDE on Linux `x86_64` with an NVIDIA GPU (Compute
+Capability ≥ 8.0), standard `opendde_v2` inference commands (`opendde pred`,
+`python runner/batch_inference.py pred`, and `python runner/inference.py`)
+**automatically** activate it through
+`opendde_kernel.opendde_inference_context(configs)` before job scheduling and
+model construction:
 
 ```bash
---triatt_kernel torch --trimul_kernel torch
+opendde pred -i examples/cofold/input.json -o ./output -n opendde_v2 --dtype bf16
 ```
 
-On CUDA BF16, distributed triangle attention uses Triton 3.3.1 from the GPU
-install extra to fuse the two attention-bias additions. Triton is part of this
-Fold-CP PyTorch path; it does not enable cuEquivariance. This limitation applies
-to multi-GPU Fold-CP only. Single-GPU inference may continue to use `auto` or
-`cuequivariance`.
+- **Environment controls**:
+  - `OPENDDE_KERNEL=auto` (default): automatically activate on supported CUDA GPUs for `opendde_v2`; fall back cleanly when `opendde-kernel` is absent or on CPU/MPS/non-v2 models.
+  - `OPENDDE_KERNEL=0`: disable OpenDDE-Kernel and run standard OpenDDE inference.
+  - `OPENDDE_KERNEL=1`: require OpenDDE-Kernel and fail fast if it is unavailable or incompatible.
+  - `OPENDDE_KERNEL_MEMORY_MODE=low_memory`: enable row-owned low-memory mode for long sequences under multi-GPU context parallelism (`torchrun --standalone --nproc-per-node=4 -m runner.batch_inference pred ...`).
+  - `OPENDDE_KERNEL_NUMERIC_MODE=compat`: closer arithmetic parity with reference PyTorch in context-parallel mode.
+- **Note**: `opendde-kernel` acceleration targets `opendde_v2` checkpoints (`opendde_v1` automatically uses the standard OpenDDE path).
+- **Custom programmatic routing**: advanced callers can still invoke `opendde_kernel.enable(...)` / `opendde_kernel.disable()` directly before constructing `InferenceRunner`.
 
 ## Compatibility run
 
 ```bash
-LAYERNORM_TYPE=torch opendde pred \
+LAYERNORM_TYPE=torch python runner/batch_inference.py pred \
   -i examples/cofold/input.json \
   -o ./output \
-  -n opendde_v1 \
+  -n opendde_v2 \
   --use_msa false \
   --use_template false \
   --use_rna_msa false \

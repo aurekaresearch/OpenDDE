@@ -26,12 +26,16 @@ What this file defines
 - `Term`: a wrapper around a potential implementation from
   `opendde.tfg.potentials`, with an evaluation interval, a weight schedule, and
   (optionally scheduled) parameters.
-- `TFGConfig`: the top-level configuration consumed by `TFGEngine`.
-
+- `TFGConfig`: the top-level configuration consumed by `TFGEngine`, whose
+  field defaults are the defaults of sample_diffusion.guidance.
+- `default_guidance_config()`: those defaults as the config mapping
+  (opendde/config/model_base.py).
 """
 
+import copy
+import dataclasses
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Iterable, Mapping
 
 import torch
@@ -191,7 +195,7 @@ _REQUIRED_FEATURES: dict[str, set[str]] = {
 }
 
 
-@dataclass
+@dataclass(frozen=True)
 class Term:
     """A single TFG energy term.
 
@@ -324,25 +328,25 @@ def build_terms(term_cfg: Mapping[str, Any] | None) -> list[Term]:
         weight_cfg = raw.pop("weight", 0.0)
         enable_projection = bool(raw.pop("enable_projection", True))
         weight = schedule_from_cfg(weight_cfg)
-        param_templates = {}
-        for k, v in raw.items():
-            if isinstance(v, dict) and "type" in v:
-                # Schedule spec.
-                try:
-                    param_templates[k] = schedule_from_cfg(v)
-                    continue
-                except Exception:
-                    # Not a valid schedule spec; keep raw dict.
-                    pass
-            param_templates[k] = v
-
         if name not in potentials.CLASS_REGISTRY:
             raise KeyError(
                 f"Unknown potential '{name}'. Available: {sorted(potentials.CLASS_REGISTRY.keys())}"
             )
         pot_cls = potentials.CLASS_REGISTRY[name]
-        # Instantiate the potential. Parameters are passed at call-time so the
-        # same instance can be reused across diffusion steps.
+        unknown = sorted(set(raw) - set(pot_cls.DEFAULTS))
+        if unknown:
+            raise KeyError(
+                f"{name} has no parameter {unknown}; its parameters are "
+                f"{sorted(pot_cls.DEFAULTS)} besides interval, weight and "
+                "enable_projection"
+            )
+        # A mapping with a "type" key is a schedule of the parameter.
+        param_templates = {
+            k: schedule_from_cfg(v) if isinstance(v, Mapping) and "type" in v else v
+            for k, v in raw.items()
+        }
+        # Parameters are passed at call time, so one instance serves every
+        # diffusion step.
         pot = pot_cls()
         terms.append(
             Term(
@@ -355,11 +359,6 @@ def build_terms(term_cfg: Mapping[str, Any] | None) -> list[Term]:
             )
         )
     return terms
-
-
-# Backwards-compatible alias: keep the previous private name working for any
-# existing importers. New code should use the public `build_terms`.
-_build_terms = build_terms
 
 
 def validate_features(feats: Mapping[str, Any], terms: Iterable[Term]) -> None:
@@ -381,35 +380,148 @@ def validate_features(feats: Mapping[str, Any], terms: Iterable[Term]) -> None:
         raise KeyError("\n".join(lines))
 
 
+_RIGID_CONTACT_MODES = ("auto", "on", "off", "control")
+_RIGID_CORE_MODES = ("auto", "on", "off", "check")
+
+
+@dataclass(frozen=True)
+class RigidConfig:
+    """Rigid-body guidance of contact and epitope requests
+    (docs/tfg_constraint_guidance.md)."""
+
+    # auto: on when TFG is on and the input has an epitope request or contact
+    # pairs rigid guidance can apply, off otherwise; on / off / control as given.
+    contact: str = "auto"
+    # Implementation (rigid_core.dispatch): auto (the accelerated Triton core
+    # when CUDA and Triton allow, torch otherwise), on (as auto, but warns when
+    # the core cannot be used), off (torch only), check (both, the torch result
+    # is used and the difference logged).
+    core: str = "auto"
+    # Early pass on the denoiser's clean estimate x0, at steps
+    # early_start, early_start + early_every, ... up to early_last.
+    early_pass: bool = True
+    early_start: int = 100
+    early_every: int = 3
+    early_last: int = 189
+    # Late pass on the sampled state: a coarse search at late_start (at most
+    # the last step) and at the last step, a refinement at every multiple of
+    # late_every from late_start on and at the last step.
+    late_pass: bool = True
+    late_start: int = 190
+    late_every: int = 2
+
+    def __post_init__(self) -> None:
+        if self.contact not in _RIGID_CONTACT_MODES:
+            raise ValueError(f"rigid.contact must be one of {_RIGID_CONTACT_MODES}")
+        if self.core not in _RIGID_CORE_MODES:
+            raise ValueError(f"rigid.core must be one of {_RIGID_CORE_MODES}")
+        if (
+            self.early_start < 0
+            or self.early_every < 1
+            or self.early_last < self.early_start
+        ):
+            raise ValueError("rigid.early_start / early_every / early_last are invalid")
+        if self.late_start < 0 or self.late_every < 1:
+            raise ValueError("rigid.late_start / late_every are invalid")
+
+
+def parse_rigid_overrides(items: Iterable[str]) -> dict[str, Any]:
+    """``KEY=VALUE`` strings (e.g. from the command line) as RigidConfig fields."""
+    types = {f.name: type(f.default) for f in fields(RigidConfig)}
+    overrides: dict[str, Any] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or key not in types:
+            raise ValueError(
+                f"rigid override {item!r} must be KEY=VALUE with KEY one of {sorted(types)}"
+            )
+        if types[key] is bool:
+            if value.lower() not in ("true", "false"):
+                raise ValueError(f"rigid override {key} must be true or false")
+            overrides[key] = value.lower() == "true"
+        else:
+            overrides[key] = types[key](value)
+    return overrides
+
+
 @dataclass(frozen=True)
 class TFGConfig:
-    """Top-level configuration consumed by `TFGEngine`.
-
-    Fields are intentionally plain Python types so they are easy to construct
-    from JSON/YAML, serialize, and log.
-    """
+    """Top-level configuration consumed by `TFGEngine`. The field defaults are the
+    defaults of sample_diffusion.guidance."""
 
     # Whether TFG is enabled at all.
-    enable: bool
+    enable: bool = False
     # Strength of denoiser-path guidance (gradient through the denoiser).
-    rho: float
+    rho: float = 0.0
     # Step size for direct refinement on predicted x0.
-    mu: float
+    mu: float = 0.1
     # MC noise std used by the logp estimator.
-    eps_std: float
+    eps_std: float = 0.0
     # Number of MC samples.
-    eps_batch: int
+    eps_batch: int = 1
     # Outer loop count inside one diffusion step.
-    outer_steps: int
+    outer_steps: int = 1
     # Inner refinement loop count on x0 inside one outer step.
-    inner_steps: int
+    inner_steps: int = 20
     # Number of projection iterations.
-    projection_outer_steps: int
-    projection_inner_steps: int
+    projection_outer_steps: int = 2
+    projection_inner_steps: int = 10
     # Configured terms (potentials) to apply.
-    terms: tuple[Term, ...]
-    # Debug switch: log per-term energies at the last refinement step.
-    log_last_step_energy: bool = False
+    terms: tuple[Term, ...] = ()
+    # Log per-term energies at the last refinement step.
+    log_last_step_energy: bool = True
+    rigid: RigidConfig = RigidConfig()
+
+
+# Terms of sample_diffusion.guidance: {PotentialName: {interval, weight,
+# enable_projection, ...parameters}}.
+DEFAULT_TERMS: dict[str, dict[str, Any]] = {
+    "VinaStericPotential": {"interval": 1, "weight": 0.1, "buffer": 0.225},
+    "ExperimentalTorsionPotential": {"interval": 1, "weight": 0.0015},
+    "InterchainBondPotential": {"interval": 1, "weight": 0.15, "buffer": 2.0},
+    "UserDistanceRestraintPotential": {
+        "interval": 1,
+        "weight": 0.5,
+        "enable_projection": True,
+    },
+    "PairwiseDistancePotential": {
+        "interval": 1,
+        "weight": 0.5,
+        "enable_projection": True,
+        "bond_buffer": 0.00,
+        "angle_buffer": 0.00,
+        "clash_buffer": 0.00,
+    },
+    "ChiralAtomPotential": {
+        "interval": 1,
+        "weight": 0.0,
+        "enable_projection": True,
+        "buffer": 0.6155,
+    },
+    "StereoBondPotential": {"interval": 1, "weight": 0.25, "buffer": 0.52360},
+    "PlanarImproperPotential": {"interval": 1, "weight": 0.12},
+    "LinearBondPotential": {"interval": 1, "weight": 0.25, "buffer": 0.08726646259},
+}
+
+
+def default_guidance_config() -> dict[str, Any]:
+    """The defaults of sample_diffusion.guidance as a config mapping."""
+    d = TFGConfig()
+    return {
+        "enable": d.enable,
+        "log_last_step_energy": d.log_last_step_energy,
+        "rho": d.rho,
+        "mu": d.mu,
+        "mc": {"std": d.eps_std, "batch": d.eps_batch},
+        "steps": {
+            "tfg_outer": d.outer_steps,
+            "tfg_inner": d.inner_steps,
+            "projection_outer": d.projection_outer_steps,
+            "projection_inner": d.projection_inner_steps,
+        },
+        "rigid": dataclasses.asdict(d.rigid),
+        "terms": copy.deepcopy(DEFAULT_TERMS),
+    }
 
 
 def parse_tfg_config(guidance_cfg: Mapping[str, Any] | None) -> TFGConfig:
@@ -424,6 +536,7 @@ def parse_tfg_config(guidance_cfg: Mapping[str, Any] | None) -> TFGConfig:
         - `steps`: mapping with `tfg_outer`, `tfg_inner`, `projection`
         - `terms`: mapping `{PotentialName: {interval, weight, ...params}}`
         - `log_last_step_energy`: bool
+        - `rigid`: mapping of `RigidConfig` fields
 
     This parser performs basic validation and normalization:
         - clamps batch sizes / step counts to be non-negative where applicable,
@@ -431,19 +544,7 @@ def parse_tfg_config(guidance_cfg: Mapping[str, Any] | None) -> TFGConfig:
         - errors out on unknown top-level keys to avoid silent misconfiguration.
     """
     if guidance_cfg is None:
-        # No guidance config means guidance is completely disabled.
-        return TFGConfig(
-            enable=False,
-            rho=0.0,
-            mu=0.0,
-            eps_std=0.0,
-            eps_batch=1,
-            outer_steps=1,
-            inner_steps=0,
-            projection_outer_steps=0,
-            projection_inner_steps=0,
-            terms=(),
-        )
+        return TFGConfig()
 
     cfg = dict(guidance_cfg)
     allowed_top = {
@@ -454,41 +555,38 @@ def parse_tfg_config(guidance_cfg: Mapping[str, Any] | None) -> TFGConfig:
         "steps",
         "terms",
         "log_last_step_energy",
+        "rigid",
     }
     extra = set(cfg.keys()) - allowed_top
     if extra:
         raise KeyError(f"Unsupported keys in TFG config: {sorted(extra)}")
 
-    enable = bool(cfg.get("enable", False))
-    rho = float(cfg.get("rho", 0.0))
-    mu = float(cfg.get("mu", 0.0))
-
+    d = TFGConfig()
     mc = dict(cfg.get("mc", {}))
-    eps_std = float(mc.get("std", 0.0))
-    eps_batch = int(mc.get("batch", 1))
-    eps_batch = max(1, eps_batch)
-
     steps = dict(cfg.get("steps", {}))
-
-    outer_steps = max(1, int(steps.get("tfg_outer", 1)))
-    inner_steps = max(0, int(steps.get("tfg_inner", 10)))
-    projection_outer_steps = max(0, int(steps.get("projection_outer", 2)))
-    projection_inner_steps = max(0, int(steps.get("projection_inner", 10)))
     term_cfg = cfg.get("terms", {})
     terms = tuple(build_terms(term_cfg))
+    enable = bool(cfg.get("enable", d.enable))
     if enable and len(terms) == 0:
         raise ValueError("TFG is enabled but no terms are configured")
 
     return TFGConfig(
         enable=enable,
-        rho=rho,
-        mu=mu,
-        eps_std=eps_std,
-        eps_batch=eps_batch,
-        outer_steps=outer_steps,
-        inner_steps=inner_steps,
-        projection_inner_steps=projection_inner_steps,
-        projection_outer_steps=projection_outer_steps,
+        rho=float(cfg.get("rho", d.rho)),
+        mu=float(cfg.get("mu", d.mu)),
+        eps_std=float(mc.get("std", d.eps_std)),
+        eps_batch=max(1, int(mc.get("batch", d.eps_batch))),
+        outer_steps=max(1, int(steps.get("tfg_outer", d.outer_steps))),
+        inner_steps=max(0, int(steps.get("tfg_inner", d.inner_steps))),
+        projection_outer_steps=max(
+            0, int(steps.get("projection_outer", d.projection_outer_steps))
+        ),
+        projection_inner_steps=max(
+            0, int(steps.get("projection_inner", d.projection_inner_steps))
+        ),
         terms=terms,
-        log_last_step_energy=bool(cfg.get("log_last_step_energy", False)),
+        log_last_step_energy=bool(
+            cfg.get("log_last_step_energy", d.log_last_step_energy)
+        ),
+        rigid=RigidConfig(**dict(cfg.get("rigid", {}))),
     )

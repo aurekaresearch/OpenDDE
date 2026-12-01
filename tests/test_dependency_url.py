@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Aureka AI Research
-import hashlib
 import importlib
 from pathlib import Path
 
-import pytest
-
 from opendde.config.model_registry import DEFAULT_MODEL_NAME
 
-DEFAULT_ASSET_REVISION = "eddd563ce96571f784012edd8f045181c8f8627d"
+DEFAULT_ASSET_REVISION = "e37b53cd1a703bb96a51daa48981126721768369"
 DEFAULT_DEPENDENCY_ROOT = (
     f"https://huggingface.co/aurekaresearch/OpenDDE/resolve/{DEFAULT_ASSET_REVISION}"
 )
@@ -20,12 +17,7 @@ class Config(dict):
         return self[key]
 
 
-def _inference_cache_config(
-    tmp_path,
-    *,
-    load_checkpoint_path="",
-    use_template=False,
-):
+def _inference_cache_config(tmp_path, *, use_template=False):
     common_dir = tmp_path / "common"
     common_dir.mkdir()
     components_file = common_dir / "components.cif"
@@ -42,9 +34,6 @@ def _inference_cache_config(
                 "release_dates_path": str(common_dir / "release_date_cache.json"),
             },
         },
-        load_checkpoint_path=load_checkpoint_path,
-        load_checkpoint_dir=str(tmp_path / "checkpoint"),
-        model_name=DEFAULT_MODEL_NAME,
         use_template=use_template,
     )
 
@@ -74,14 +63,7 @@ def test_dependency_urls_default_to_public_https(monkeypatch):
     assert dependency_url_module.URL["ccd_components_rdkit_mol_file"] == (
         f"{DEFAULT_COMMON_ROOT}/components.cif.rdkit_mol.pkl"
     )
-    assert dependency_url_module.URL[DEFAULT_MODEL_NAME] == (
-        f"{DEFAULT_DEPENDENCY_ROOT}/opendde.pt"
-    )
-    assert dependency_url_module.dependency_url("opendde_abag.pt") == (
-        f"{DEFAULT_DEPENDENCY_ROOT}/opendde_abag.pt"
-    )
-    assert dependency_url_module.CHECKPOINT_FILES[DEFAULT_MODEL_NAME] == "opendde.pt"
-    assert dependency_url_module.DEFAULT_ASSET_REVISION == DEFAULT_ASSET_REVISION
+    assert dependency_url_module.CHECKPOINT_FILES[DEFAULT_MODEL_NAME] == "opendde_v2.pt"
 
 
 def test_default_checkpoint_path_uses_released_filename(tmp_path):
@@ -93,7 +75,7 @@ def test_default_checkpoint_path_uses_released_filename(tmp_path):
         model_name=DEFAULT_MODEL_NAME,
     )
 
-    assert resolve_checkpoint_path(cfg) == str(tmp_path / "opendde.pt")
+    assert resolve_checkpoint_path(cfg) == str(tmp_path / "opendde_v2.pt")
 
 
 def test_dependency_url_supports_custom_https_root(monkeypatch):
@@ -101,9 +83,6 @@ def test_dependency_url_supports_custom_https_root(monkeypatch):
         monkeypatch, "https://example.com/opendde/dependency/"
     )
 
-    assert dependency_url_module.dependency_url("opendde.pt") == (
-        "https://example.com/opendde/dependency/opendde.pt"
-    )
     assert dependency_url_module.common_url("components.cif") == (
         "https://example.com/opendde/dependency/components.cif"
     )
@@ -116,9 +95,6 @@ def test_common_url_supports_independent_custom_root(monkeypatch):
         "https://example.com/opendde/common/",
     )
 
-    assert dependency_url_module.URL[DEFAULT_MODEL_NAME] == (
-        "https://example.com/opendde/dependency/opendde.pt"
-    )
     assert dependency_url_module.URL["ccd_components_file"] == (
         "https://example.com/opendde/common/components.cif"
     )
@@ -204,9 +180,7 @@ def test_download_from_url_stages_before_atomic_replace(monkeypatch, tmp_path):
 
     output_path = tmp_path / "components.cif"
     download_module.download_from_url(
-        "https://example.com/components.cif",
-        str(output_path),
-        check_weight=False,
+        "https://example.com/components.cif", str(output_path)
     )
 
     assert output_path.read_bytes() == b"demo"
@@ -278,7 +252,7 @@ def test_download_from_url_decompresses_zst_to_requested_path(monkeypatch, tmp_p
     monkeypatch.setattr(download_module, "_decompress_zst", fake_decompress_zst)
 
     output_path = tmp_path / "db.fasta"
-    download_module.download_from_url(url, str(output_path), check_weight=False)
+    download_module.download_from_url(url, str(output_path))
 
     assert output_path.read_text() == ">seq\nACGU\n"
     assert len(calls) == 1
@@ -294,209 +268,33 @@ def test_download_from_url_decompresses_zst_to_requested_path(monkeypatch, tmp_p
     assert not staged_path.exists()
 
 
-def test_download_validation_failure_preserves_existing_file(monkeypatch, tmp_path):
-    import opendde.utils.download as download_module
-
-    output_path = tmp_path / "opendde.pt"
-    output_path.write_bytes(b"existing-checkpoint")
-    staged_paths = []
-
-    def fake_retrieve(url, filename):
-        staged_paths.append(Path(filename))
-        Path(filename).write_bytes(b"invalid-checkpoint")
-
-    def fail_validation(path, **kwargs):
-        assert Path(path) != output_path
-        raise ValueError("invalid checkpoint")
-
-    monkeypatch.setattr(download_module, "_retrieve_url", fake_retrieve)
-    monkeypatch.setattr(download_module.torch, "load", fail_validation)
-
-    with pytest.raises(RuntimeError, match="invalid checkpoint"):
-        download_module.download_from_url(
-            "https://example.com/opendde.pt", str(output_path)
-        )
-
-    assert output_path.read_bytes() == b"existing-checkpoint"
-    assert len(staged_paths) == 1
-    assert not staged_paths[0].exists()
-    assert set(tmp_path.iterdir()) == {output_path}
-
-
-def _asset_metadata(content):
-    from opendde.config.dependency_url import ManagedAsset
-
-    return ManagedAsset(
-        size=len(content),
-        sha256=hashlib.sha256(content).hexdigest(),
-    )
-
-
-def test_ensure_managed_asset_keeps_matching_published_size(monkeypatch, tmp_path):
-    import opendde.utils.download as download_module
-
-    content = b"published-asset"
-    destination = tmp_path / "asset.bin"
-    destination.write_bytes(content)
-    monkeypatch.setitem(
-        download_module.MANAGED_ASSETS,
-        "test_asset",
-        _asset_metadata(content),
-    )
-    monkeypatch.setitem(
-        download_module.URL,
-        "test_asset",
-        "https://example.com/asset.bin",
-    )
-    monkeypatch.setattr(
-        download_module,
-        "_retrieve_url",
-        lambda *args, **kwargs: pytest.fail("matching asset must not download"),
-    )
-
-    download_module._ensure_managed_asset("test_asset", str(destination))
-
-    assert destination.read_bytes() == content
-
-
-@pytest.mark.parametrize(
-    "asset_name",
-    [
-        DEFAULT_MODEL_NAME,
-        "ccd_components_file",
-        "ccd_components_rdkit_mol_file",
-        "obsolete_pdbs_path",
-        "release_dates_path",
-    ],
-)
-def test_ensure_managed_asset_replaces_truncated_release_asset(
-    monkeypatch,
-    tmp_path,
-    asset_name,
-):
-    import opendde.utils.download as download_module
-
-    complete = f"complete-{asset_name}".encode()
-    source_url = download_module.URL[asset_name]
-    destination = tmp_path / Path(source_url).name
-    destination.write_bytes(complete[:-1])
-    monkeypatch.setitem(
-        download_module.MANAGED_ASSETS,
-        asset_name,
-        _asset_metadata(complete),
-    )
-
-    def fake_retrieve(url, filename):
-        assert url == source_url
-        Path(filename).write_bytes(complete)
-
-    monkeypatch.setattr(download_module, "_retrieve_url", fake_retrieve)
-
-    download_module._ensure_managed_asset(asset_name, str(destination))
-
-    assert destination.read_bytes() == complete
-
-
-def test_ensure_managed_asset_preserves_existing_file_when_repair_fails(
-    monkeypatch,
-    tmp_path,
-):
-    import opendde.utils.download as download_module
-
-    destination = tmp_path / "asset.bin"
-    destination.write_bytes(b"old")
-    expected = b"expected"
-    monkeypatch.setitem(
-        download_module.MANAGED_ASSETS,
-        "test_asset",
-        _asset_metadata(expected),
-    )
-    monkeypatch.setitem(
-        download_module.URL,
-        "test_asset",
-        "https://example.com/asset.bin",
-    )
-
-    def fake_retrieve(url, filename):
-        Path(filename).write_bytes(b"incorrect")
-
-    monkeypatch.setattr(download_module, "_retrieve_url", fake_retrieve)
-
-    with pytest.raises(RuntimeError, match="failed validation"):
-        download_module._ensure_managed_asset("test_asset", str(destination))
-
-    assert destination.read_bytes() == b"old"
-    assert set(tmp_path.iterdir()) == {destination}
-
-
-def test_download_inference_cache_routes_all_release_assets_through_one_ensurer(
-    monkeypatch,
-    tmp_path,
-):
+def test_download_inference_cache_fetches_only_missing_files(monkeypatch, tmp_path):
     import opendde.utils.download as download_module
 
     configs = _inference_cache_config(tmp_path, use_template=True)
     calls = []
-
     monkeypatch.setattr(
         download_module,
-        "_ensure_managed_asset",
-        lambda name, path: calls.append((name, path)),
+        "download_from_url",
+        lambda url, path: calls.append((url, path)),
     )
 
     download_module.download_inference_cache(configs)
 
     assert calls == [
-        ("ccd_components_file", configs.data["ccd_components_file"]),
         (
-            "ccd_components_rdkit_mol_file",
-            configs.data["ccd_components_rdkit_mol_file"],
+            download_module.URL["obsolete_pdbs_path"],
+            configs.data["template"]["obsolete_pdbs_path"],
         ),
-        ("obsolete_pdbs_path", configs.data["template"]["obsolete_pdbs_path"]),
-        ("release_dates_path", configs.data["template"]["release_dates_path"]),
         (
-            DEFAULT_MODEL_NAME,
-            str(Path(configs.load_checkpoint_dir) / "opendde.pt"),
+            download_module.URL["release_dates_path"],
+            configs.data["template"]["release_dates_path"],
         ),
     ]
 
-
-def test_download_inference_cache_does_not_replace_explicit_checkpoint(
-    monkeypatch, tmp_path
-):
-    import opendde.utils.download as download_module
-
-    checkpoint_path = tmp_path / "custom.pt"
-    checkpoint_path.write_bytes(b"PK\x03\x04truncated-custom-checkpoint")
-    original_checkpoint = checkpoint_path.read_bytes()
-    configs = _inference_cache_config(
-        tmp_path, load_checkpoint_path=str(checkpoint_path)
+    calls.clear()
+    (tmp_path / "no_template").mkdir()
+    download_module.download_inference_cache(
+        _inference_cache_config(tmp_path / "no_template", use_template=False)
     )
-    monkeypatch.setattr(
-        download_module,
-        "_ensure_managed_asset",
-        lambda *args, **kwargs: None,
-    )
-
-    download_module.download_inference_cache(configs)
-
-    assert checkpoint_path.read_bytes() == original_checkpoint
-
-
-def test_download_inference_cache_rejects_missing_explicit_checkpoint(
-    monkeypatch, tmp_path
-):
-    import opendde.utils.download as download_module
-
-    checkpoint_path = tmp_path / "missing-custom.pt"
-    configs = _inference_cache_config(
-        tmp_path, load_checkpoint_path=str(checkpoint_path)
-    )
-    monkeypatch.setattr(
-        download_module,
-        "_ensure_managed_asset",
-        lambda *args, **kwargs: None,
-    )
-
-    with pytest.raises(FileNotFoundError, match="Given checkpoint path not exist"):
-        download_module.download_inference_cache(configs)
+    assert calls == []

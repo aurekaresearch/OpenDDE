@@ -106,32 +106,6 @@ class Filter(object):
         return atom_array
 
     @staticmethod
-    def remove_polymer_chains_too_short(
-        atom_array: AtomArray, entity_poly_type: dict
-    ) -> AtomArray:
-        chain_starts = struc.get_chain_starts(atom_array, add_exclusive_stop=True)
-        invalid_chains = []  # list of [start, end)
-        for index in range(len(chain_starts) - 1):
-            start, end = chain_starts[index], chain_starts[index + 1]
-            entity_id = atom_array.label_entity_id[start]
-            num_residue_ids = len(set(atom_array.label_seq_id[start:end]))
-            if (
-                entity_poly_type.get(entity_id, "non-poly")
-                in (
-                    "polypeptide(L)",  # TODO: how to handle polypeptide(D)?
-                    "polyribonucleotide",
-                    "polydeoxyribonucleotide",
-                )
-                and num_residue_ids < 4
-            ):
-                invalid_chains.append((start, end))
-        mask = np.ones(len(atom_array), dtype=bool)
-        for start, end in invalid_chains:
-            mask[start:end] = False
-        atom_array = atom_array[mask]
-        return atom_array
-
-    @staticmethod
     def remove_polymer_chains_with_consecutive_c_alpha_too_far_away(
         atom_array: AtomArray, entity_poly_type: dict, max_distance: float = 10.0
     ) -> AtomArray:
@@ -302,56 +276,6 @@ class Filter(object):
             or atom_array.centre_atom_mask.sum() <= max_tokens_num
         )
         return atom_array, input_chains_num
-
-    @staticmethod
-    def _get_clash_mask(
-        atom_array: AtomArray,
-        kdtree_query_result: np.ndarray,
-        removed_chain_ids: set[str],
-    ) -> np.ndarray:
-        """
-        Identify atomic clashes between chains using KDTree query results.
-
-        Implements clash detection criteria from AlphaFold3 (SI Chapter 2.5.4):
-        - Atoms within 1.7 Å considered clashing (but we use 1.6 Å here)
-        - Excludes intra-chain clashes and covalent bonds
-        - Respects chain removal priority from previous iterations
-
-        Args:
-            atom_array (AtomArray): Full atomic structure data
-            kdtree_query_result (np.ndarray): Precomputed neighbor indices from KDTree.query_ball_point
-            removed_chain_ids (set[str]): Chains already scheduled for removal
-
-        Returns:
-            np.ndarray: Boolean array where True indicates atoms involved in inter-chain clashes
-            meeting removal criteria
-        """
-        clash_mask = np.zeros(len(atom_array), dtype=bool)
-        for atom_idx, clashes in enumerate(kdtree_query_result):
-            chain_id_i = atom_array.chain_id[atom_idx]
-            if chain_id_i in removed_chain_ids:
-                continue
-
-            if len(clashes) == 1:
-                # only clash with itself
-                continue
-
-            bonded_atoms, _bond_types = atom_array.bonds.get_bonds(atom_idx)
-            for clashed_atom_idx in clashes:
-                chain_id_j = atom_array.chain_id[clashed_atom_idx]
-                if chain_id_j in removed_chain_ids:
-                    continue
-
-                # clash with itself
-                if chain_id_i == chain_id_j:
-                    continue
-
-                # if two atoms are covalent, they are not considered as clashing.
-                if clashed_atom_idx in bonded_atoms:
-                    continue
-                clash_mask[atom_idx] = True
-                break
-        return clash_mask
 
     @staticmethod
     def remove_clashing_chains(
@@ -772,62 +696,6 @@ class Filter(object):
         return atom_array[keep_mask]
 
     @staticmethod
-    def get_rep_chains_for_too_many_chains(
-        atom_array: AtomArray, radius: float = 5.0
-    ) -> list[str]:
-        """
-        Get the representative chains from the given atom array.
-
-        Args:
-            atom_array (AtomArray): Biotite AtomArray Object of a Bioassembly.
-            radius (float): radius to find interface chains.
-
-        Returns:
-            list: A list of chain IDs that are considered representative chains.
-        """
-        core_chains = set()
-        sele_entities = set()
-
-        all_entities = np.unique(atom_array.label_entity_id)
-
-        chains, chain_atom_counts = np.unique(atom_array.chain_id, return_counts=True)
-        sort_idx_by_atom_cnt = np.argsort(chain_atom_counts)[::-1]
-        sorted_chains = chains[sort_idx_by_atom_cnt]
-
-        cell_list = struc.CellList(
-            atom_array, cell_size=radius, selection=atom_array.is_resolved
-        )
-
-        for chain in sorted_chains:
-            chain_mask = (atom_array.chain_id == chain) & atom_array.is_resolved
-            if not np.any(chain_mask):
-                # none of atom are resolved
-                continue
-            entity_id = atom_array.label_entity_id[chain_mask][0]
-            if entity_id in sele_entities:
-                continue
-
-            coords = atom_array.coord[chain_mask]
-
-            # Get atom indices from the current cell and the eight surrounding cells.
-            neighbors_ids_2d = cell_list.get_atoms_in_cells(
-                coords,
-                cell_radius=1,
-            )
-            neighbors_ids = np.unique(neighbors_ids_2d)
-
-            neighbors_entity_ids = np.unique(atom_array.label_entity_id[neighbors_ids])
-            sele_entities |= set(neighbors_entity_ids)
-
-            neighbors_chain_ids = set(atom_array.chain_id[neighbors_ids])
-            core_chains |= neighbors_chain_ids
-
-            if sele_entities == set(all_entities):
-                # Stop when already sele all entities
-                break
-        return list(core_chains)
-
-    @staticmethod
     def _filter_altloc_by_local_largest(atom_array: AtomArray) -> np.ndarray:
         """
         Select alternate conformations with highest average occupancy in contiguous
@@ -1000,64 +868,3 @@ class Filter(object):
             )
             atom_array = atom_array[np.isin(atom_array.chain_id, list(largest_cc))]
             return atom_array
-
-    @staticmethod
-    def remove_too_far_away_chains(
-        atom_array: AtomArray, dist_thres: float = 30.0
-    ) -> AtomArray:
-        """
-        Filter out symmetry copies that are too far from the asymmetric unit.
-
-        Args:
-            atom_array: Input structure containing both main and symmetry copies
-            dist_thres: Maximum allowed distance (Å) from main unit's bounding box
-
-        Returns:
-            AtomArray: Filtered structure with distant symmetry copies removed
-        """
-        resolved_asym_unit_mask = (
-            np.char.find(atom_array.chain_id, ".") == -1
-        ) & atom_array.is_resolved
-
-        other_resolved_mask = (
-            np.char.find(atom_array.chain_id, ".") != -1
-        ) & atom_array.is_resolved
-
-        asym_unit_coord = atom_array.coord[resolved_asym_unit_mask]
-        xyz_min = np.min(asym_unit_coord, axis=0)
-        xyz_max = np.max(asym_unit_coord, axis=0)
-
-        inner_chain_id = list(np.unique(atom_array.chain_id[resolved_asym_unit_mask]))
-        for chain_id in np.unique(atom_array.chain_id[other_resolved_mask]):
-            chain_mask = (atom_array.chain_id == chain_id) & atom_array.is_resolved
-            coords = atom_array.coord[chain_mask]
-            if np.any(
-                (coords - xyz_min > -dist_thres) | (coords - xyz_max < dist_thres)
-            ):
-                inner_chain_id.append(chain_id)
-
-        atom_array = atom_array[np.isin(atom_array.chain_id, inner_chain_id)]
-
-        resolved_asym_unit_mask = (
-            np.char.find(atom_array.chain_id, ".") == -1
-        ) & atom_array.is_resolved
-
-        other_resolved_mask = (
-            np.char.find(atom_array.chain_id, ".") != -1
-        ) & atom_array.is_resolved
-
-        kdtree = KDTree(atom_array.coord[resolved_asym_unit_mask])
-        query_result = kdtree.query_ball_point(
-            atom_array.coord[other_resolved_mask],
-            r=dist_thres,
-        )
-        in_dist_mask = [True if q else False for q in query_result]
-        selected_chain_ids = np.unique(
-            atom_array.chain_id[other_resolved_mask][in_dist_mask]
-        )
-
-        atom_array = atom_array[
-            (np.isin(atom_array.chain_id, selected_chain_ids))
-            | (np.char.find(atom_array.chain_id, ".") == -1)
-        ]
-        return atom_array

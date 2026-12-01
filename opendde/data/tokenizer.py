@@ -6,7 +6,6 @@ from biotite.structure import AtomArray
 
 from opendde.data.constants import ELEMS, STD_RESIDUES
 
-
 STRUCTURAL_TOKEN_ROLES = {
     "atom": 0,
     "protein_bb": 1,

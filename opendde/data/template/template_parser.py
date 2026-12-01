@@ -64,10 +64,6 @@ class AlignmentError(TemplateError):
     """Raised when alignment between query and template fails."""
 
 
-class SequenceNotInTemplateError(AlignmentError):
-    """Raised when template mmCIF doesn't contain the expected sequence."""
-
-
 class QueryToTemplateAlignError(AlignmentError):
     """Raised when the query cannot be aligned to the template."""
 
@@ -482,15 +478,6 @@ class TemplateHit:
     hit_sequence: str
     indices_query: List[int]
     indices_hit: List[int]
-
-    @functools.cached_property
-    def query_to_hit_mapping(self) -> Mapping[int, int]:
-        """Maps 0-based query indices to 0-based hit indices."""
-        mapping = {}
-        for q_idx, h_idx in zip(self.indices_query, self.indices_hit):
-            if (q_idx != -1) and (h_idx != -1):
-                mapping[q_idx] = h_idx
-        return mapping
 
 
 @dataclasses.dataclass(frozen=True)

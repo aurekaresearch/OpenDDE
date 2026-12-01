@@ -21,7 +21,6 @@ import numpy as np
 from biotite.file import InvalidFileError
 from biotite.structure import AtomArray, AtomArrayStack
 from biotite.structure.bonds import BondList, BondType
-from biotite.structure.box import coord_to_fraction, fraction_to_coord
 from biotite.structure.io.pdbx import convert as pdbx_convert
 
 PDBX_BOND_TYPE_ID_TO_TYPE = {
@@ -35,20 +34,6 @@ PDBX_BOND_TYPE_ID_TO_TYPE = {
     "modres": BondType.SINGLE,
     "modres_link": BondType.SINGLE,
     # "metalc": BondType.COORDINATION,  # no metalc for OpenDDE
-}
-
-
-PDBX_BOND_TYPE_TO_ORDER = {
-    BondType.SINGLE: "sing",
-    BondType.DOUBLE: "doub",
-    BondType.TRIPLE: "trip",
-    BondType.QUADRUPLE: "quad",
-    BondType.AROMATIC_SINGLE: "sing",
-    BondType.AROMATIC_DOUBLE: "doub",
-    BondType.AROMATIC_TRIPLE: "trip",
-    # These are masked later, it is merely added here to avoid a KeyError
-    BondType.ANY: "",
-    # BondType.COORDINATION: "",
 }
 
 
@@ -369,79 +354,17 @@ def bond_list_concatenate(bonds_lists):
     if not isinstance(bonds_lists, Sequence):
         bonds_lists = list(bonds_lists)
 
-    merged_bonds = np.concatenate([bond_list._bonds for bond_list in bonds_lists])
+    bond_arrays = [bond_list.as_array() for bond_list in bonds_lists]
+    merged_bonds = np.concatenate(bond_arrays)
     # Offset the indices of appended bonds list
     # (consistent with addition of AtomArray)
     start = 0
     stop = 0
     cum_atom_count = 0
-    for bond_list in bonds_lists:
-        stop = start + bond_list._bonds.shape[0]
+    for bond_list, bond_array in zip(bonds_lists, bond_arrays):
+        stop = start + bond_array.shape[0]
         merged_bonds[start:stop, :2] += cum_atom_count
-        cum_atom_count += bond_list._atom_count
+        cum_atom_count += bond_list.get_atom_count()
         start = stop
 
-    merged_bond_list = BondList(cum_atom_count)
-    # Array is not used in constructor to prevent unnecessary
-    # maximum and redundant bond calculation
-    merged_bond_list._bonds = merged_bonds
-    merged_bond_list._max_bonds_per_atom = max(
-        [bond_list._max_bonds_per_atom for bond_list in bonds_lists]
-    )
-    return merged_bond_list
-
-
-def move_inside_box(coord, box):
-    r"""
-    Move all coordinates into the given box, with the box vectors
-    originating at *(0,0,0)*.
-
-    Coordinates are outside the box, when they cannot be represented by
-    a linear combination of the box vectors with scalar factors
-    :math:`0 \le a_i \le 1`.
-    In this case the affected coordinates are translated by the box
-    vectors, so that they are inside the box.
-
-    Parameters
-    ----------
-    coord : ndarray, dtype=float, shape=(n,3) or shape=(m,n,3)
-        The coordinates for one or multiple models.
-    box : ndarray, dtype=float, shape=(3,3) or shape=(m,3,3)
-        The box(es) for one or multiple models.
-        When `coord` is given for multiple models, :attr:`box` must be
-        given for multiple models as well.
-
-    Returns
-    -------
-    moved_coord : ndarray, dtype=float, shape=(n,3) or shape=(m,n,3)
-        The moved coordinates.
-        Has the same shape is the input `coord`.
-    translation_operation_id : int
-        The translational offset applied to the operation_ids.
-
-    Examples
-    --------
-
-    >>> box = np.array([[10,0,0], [0,10,0], [0,0,10]], dtype=float)
-    >>> inside_coord        = [ 1,  2,  3]
-    >>> outside_coord       = [ 1, 22, 54]
-    >>> other_outside_coord = [-4,  8,  6]
-    >>> coord = np.stack([inside_coord, outside_coord, other_outside_coord])
-    >>> print(coord)
-    [[ 1  2  3]
-     [ 1 22 54]
-     [-4  8  6]]
-    >>> moved_coord, translation_operation_id = move_inside_box(coord, box)
-    >>> print(moved_coord.astype(int))
-    [[1 2 3]
-     [1 2 4]
-     [6 8 6]]
-    >>> print(translation_operation_id)
-    [0 -25 100]
-    """
-    fractions = coord_to_fraction(coord, box)
-    fractions_rem = fractions % 1
-    offset = (fractions_rem - fractions).astype(int)
-    assert np.all(np.abs(offset) < 5)
-    translation_operation_id = offset[:, 0] * 100 + offset[:, 1] * 10 + offset[:, 2]
-    return fraction_to_coord(fractions_rem, box), translation_operation_id
+    return BondList(cum_atom_count, merged_bonds)

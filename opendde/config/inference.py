@@ -2,13 +2,12 @@
 # Copyright (c) 2026 Aureka AI Research
 import copy
 import logging
-import os
 from collections.abc import Mapping
 from typing import Any, Optional
 
 import torch
 
-from opendde.config.config import parse_configs
+from opendde.config.common.parser import parse_configs
 from opendde.config.data import data_configs
 from opendde.config.inference_defaults import inference_configs
 from opendde.config.model_base import configs as configs_base
@@ -17,7 +16,6 @@ from opendde.config.schema import OpenDDEConfig
 from opendde.utils.environment import (
     CuEquivarianceRuntimeStatus,
     get_cuequivariance_runtime_status,
-    select_torch_device,
 )
 
 TRIANGLE_KERNELS = ("auto", "cuequivariance", "torch")
@@ -112,7 +110,6 @@ def validate_inference_schedule(configs: OpenDDEConfig) -> None:
 
     for option, value in (
         ("model.N_cycle", configs.model.N_cycle),
-        ("model.N_model_seed", configs.model.N_model_seed),
         ("sample_diffusion.N_step", configs.sample_diffusion.N_step),
         ("sample_diffusion.N_sample", configs.sample_diffusion.N_sample),
     ):
@@ -206,28 +203,6 @@ def apply_runtime_compatibility(
     validate_inference_schedule(configs)
     validate_config_triangle_kernels(configs)
 
-    # The maintained 1 x P implementation owns the distributed triangle
-    # schedule and is validated only with its PyTorch kernels.  Leaving the CLI
-    # default at ``auto`` previously selected cuEquivariance whenever its
-    # packages imported successfully, despite the Fold-CP documentation saying
-    # that backend is unsupported.  That silently changed P=1/P>1 numerics and
-    # could enter an unsupported collective/kernel combination.
-    if getattr(configs, "foldcp_mode", "single") == "distributed":
-        explicit_cueq = {
-            configs.triangle_multiplicative,
-            configs.triangle_attention,
-        } & {"cuequivariance"}
-        if explicit_cueq:
-            raise ValueError(
-                "Distributed 1 x P Fold-CP does not support cuEquivariance "
-                "triangle kernels. Use --trimul_kernel torch "
-                "--triatt_kernel torch."
-            )
-        if configs.triangle_multiplicative == "auto":
-            configs.triangle_multiplicative = "torch"
-        if configs.triangle_attention == "auto":
-            configs.triangle_attention = "torch"
-
     requested_kernels = {
         configs.triangle_multiplicative,
         configs.triangle_attention,
@@ -260,10 +235,3 @@ def apply_runtime_compatibility(
 
     validate_triangle_kernel_runtime(configs, runtime_status)
     return configs
-
-
-def update_gpu_compatible_configs(configs: OpenDDEConfig) -> OpenDDEConfig:
-    """Compatibility wrapper that resolves a device once before applying policy."""
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    device = select_torch_device(configs.device, local_rank=local_rank)
-    return apply_runtime_compatibility(configs, device)

@@ -180,7 +180,7 @@ def test_cc6_is_unavailable_without_cc7_precision_policy(monkeypatch):
 def test_broken_optional_import_is_installed_but_unusable(monkeypatch):
     monkeypatch.setattr(environment, "module_available", lambda module_name: True)
     monkeypatch.setattr(
-        environment, "distribution_version", lambda module_name: "0.8.0"
+        environment, "distribution_version", lambda module_name: "0.13.0"
     )
 
     def broken_import(module_name):
@@ -198,15 +198,15 @@ def test_broken_optional_import_is_installed_but_unusable(monkeypatch):
 def test_cuda_probe_failure_keeps_cpu_torch_usable(monkeypatch):
     monkeypatch.setattr(environment, "module_available", lambda module_name: True)
     monkeypatch.setattr(
-        environment, "distribution_version", lambda module_name: "2.7.1"
+        environment, "distribution_version", lambda module_name: "2.15.0"
     )
 
     def fail_cuda_probe():
         raise OSError("CUDA driver mismatch")
 
     torch_module = SimpleNamespace(
-        __version__="2.7.1",
-        version=SimpleNamespace(cuda="12.6"),
+        __version__="2.15.0",
+        version=SimpleNamespace(cuda="13.2"),
         cuda=SimpleNamespace(is_available=fail_cuda_probe),
     )
     monkeypatch.setattr(
@@ -233,7 +233,7 @@ def test_doctor_probes_each_optional_package_once(monkeypatch):
     monkeypatch.setattr(
         environment,
         "get_torch_runtime_info",
-        lambda: environment.TorchRuntimeInfo(installed=True, version="2.7.1"),
+        lambda: environment.TorchRuntimeInfo(installed=True, version="2.15.0"),
     )
     monkeypatch.setattr(
         environment, "select_torch_device", lambda requested: torch.device("cpu")
@@ -250,7 +250,7 @@ def test_doctor_probes_each_optional_package_once(monkeypatch):
     assert 'python -m pip install "opendde[gpu]"' in report
     assert "uv pip install --torch-backend auto opendde" in report
     assert "uv pip install --torch-backend cpu opendde" in report
-    assert 'uv pip install --torch-backend cu126 "opendde[gpu]"' in report
+    assert 'uv pip install "opendde[gpu]"' in report
 
 
 def test_torch_summary_distinguishes_missing_from_broken():
@@ -261,7 +261,7 @@ def test_torch_summary_distinguishes_missing_from_broken():
     assert "installed but unusable" in environment._torch_summary(
         environment.TorchRuntimeInfo(
             installed=True,
-            version="2.7.1",
+            version="2.15.0",
             import_error="OSError: incompatible shared library",
         )
     )

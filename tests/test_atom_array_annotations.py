@@ -3,7 +3,7 @@
 import numpy as np
 from biotite.structure import AtomArray
 
-from opendde.data.core.parser import AddAtomArrayAnnot, MMCIFParser
+from opendde.data.core.parser import MMCIFParser
 
 
 def _make_ala_atom_array(chain_ids: list[str]) -> AtomArray:
@@ -46,20 +46,3 @@ def test_mmcif_parser_mse_to_met_uses_shared_normalization():
     assert atom_array.res_name.tolist() == ["MET"]
     assert atom_array.element.tolist() == ["S"]
     assert atom_array.hetero.tolist() == [False]
-
-
-def test_add_token_annotations_preserves_standard_mask_relationships(monkeypatch):
-    _patch_standard_ccd(monkeypatch)
-    atom_array = _make_ala_atom_array(["A"])
-
-    atom_array = AddAtomArrayAnnot.add_token_annotations(
-        atom_array,
-        {"1": "polypeptide(L)"},
-    )
-
-    assert atom_array.mol_type.tolist() == ["protein"] * 5
-    assert atom_array.centre_atom_mask.tolist() == [0, 1, 0, 0, 0]
-    assert atom_array.distogram_rep_atom_mask.tolist() == [0, 0, 0, 0, 1]
-    assert atom_array.plddt_m_rep_atom_mask.tolist() == [0, 1, 0, 0, 0]
-    assert atom_array.modified_res_mask.tolist() == [0, 0, 0, 0, 0]
-    assert atom_array.centre_atom_mask.sum() == atom_array.distogram_rep_atom_mask.sum()

@@ -2,7 +2,6 @@
 # Copyright (c) 2026 Aureka AI Research
 """Download utilities for OpenDDE."""
 
-import hashlib
 import logging
 import os
 import shutil
@@ -11,18 +10,12 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from os.path import exists as opexists
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlsplit
 
-import torch
 import requests
 
-from opendde.config.dependency_url import (
-    CHECKPOINT_FILES,
-    MANAGED_ASSETS,
-    URL,
-    ManagedAsset,
-)
+from opendde.config.dependency_url import CHECKPOINT_FILES, URL
 
 logger = logging.getLogger(__name__)
 _DOWNLOAD_ATTEMPTS = 3
@@ -167,52 +160,18 @@ def _temporary_download_path(checkpoint_path: str, *, suffix: str) -> Iterator[s
             pass
 
 
-def download_from_url(
-    tos_url: str,
-    checkpoint_path: str,
-    check_weight: bool = True,
-    *,
-    validator: Callable[[str], None] | None = None,
-) -> None:
-    """
-    Download a file from URL and optionally verify if it's a valid checkpoint.
-
-    Args:
-        tos_url: URL to download from.
-        checkpoint_path: Local path to save the downloaded file.
-        check_weight: Whether to load the staged file as a PyTorch checkpoint.
-        validator: Optional validation callback invoked before atomic replacement.
-
-    Raises:
-        RuntimeError: If download or verification fails.
-    """
-    with _temporary_download_path(checkpoint_path, suffix=".part") as staged_path:
-        if _should_decompress_zst(tos_url, checkpoint_path):
+def download_from_url(source_url: str, destination: str) -> None:
+    """Download a file (decompressing a .zst source) and move it into place."""
+    with _temporary_download_path(destination, suffix=".part") as staged_path:
+        if _should_decompress_zst(source_url, destination):
             with _temporary_download_path(
-                checkpoint_path, suffix=".download.zst"
+                destination, suffix=".download.zst"
             ) as compressed_path:
-                _retrieve_url(tos_url, compressed_path)
-                _decompress_zst(compressed_path, staged_path, tos_url)
+                _retrieve_url(source_url, compressed_path)
+                _decompress_zst(compressed_path, staged_path, source_url)
         else:
-            _retrieve_url(tos_url, staged_path)
-
-        try:
-            if check_weight:
-                ckpt = torch.load(staged_path, map_location="cpu", weights_only=False)
-                del ckpt
-            if validator is not None:
-                validator(staged_path)
-        except Exception as e:
-            if check_weight and validator is None:
-                raise RuntimeError(
-                    f"Download model checkpoint failed: {e}. Please download "
-                    f"manually with: wget {tos_url} -O {checkpoint_path}"
-                ) from e
-            raise RuntimeError(
-                f"Downloaded asset from {tos_url} failed validation: {e}"
-            ) from e
-
-        os.replace(staged_path, checkpoint_path)
+            _retrieve_url(source_url, staged_path)
+        os.replace(staged_path, destination)
 
 
 def resolve_checkpoint_path(configs: Any) -> str:
@@ -234,83 +193,19 @@ def resolve_checkpoint_path(configs: Any) -> str:
     return os.path.join(configs.load_checkpoint_dir, checkpoint_file)
 
 
-def _sha256(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as file_handle:
-        for chunk in iter(lambda: file_handle.read(8 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _validate_managed_asset(path: str, asset: ManagedAsset) -> None:
-    actual_size = os.path.getsize(path)
-    if actual_size != asset.size:
-        raise ValueError(f"expected {asset.size} bytes, got {actual_size} bytes")
-    actual_sha256 = _sha256(path)
-    if actual_sha256 != asset.sha256:
-        raise ValueError(f"expected SHA256 {asset.sha256}, got {actual_sha256}")
-
-
-def _ensure_managed_asset(asset_name: str, destination: str) -> None:
-    """Ensure a release-managed asset has the expected identity."""
-    asset = MANAGED_ASSETS[asset_name]
-    if opexists(destination) and os.path.getsize(destination) == asset.size:
-        return
-
-    if opexists(destination):
-        logger.warning(
-            "Managed asset at %s has an unexpected size; downloading a verified "
-            "replacement.",
-            destination,
-        )
-    os.makedirs(os.path.dirname(os.path.abspath(destination)), exist_ok=True)
-    source_url = URL[asset_name]
-    if os.path.basename(urlsplit(source_url).path) != os.path.basename(destination):
-        raise ValueError(
-            f"Managed asset file name mismatch: {source_url} and {destination}."
-        )
-    logger.info(
-        "Downloading managed asset from\n %s...\n to %s", source_url, destination
-    )
-    download_from_url(
-        source_url,
-        destination,
-        check_weight=False,
-        validator=lambda path: _validate_managed_asset(path, asset),
-    )
-
-
 def download_inference_cache(configs: Any) -> None:
-    """
-    Download necessary data and model checkpoints for inference.
-
-    Args:
-        configs: Configuration object containing paths and model names.
-    """
-    for cache_name in (
-        "ccd_components_file",
-        "ccd_components_rdkit_mol_file",
-    ):
-        _ensure_managed_asset(cache_name, configs["data"][cache_name])
-
+    """Download the CCD files, and the template release data when templates are
+    used, if they are missing."""
+    assets = {
+        name: configs["data"][name]
+        for name in ("ccd_components_file", "ccd_components_rdkit_mol_file")
+    }
     if configs.use_template:
-        for cache_name in (
-            "obsolete_pdbs_path",
-            "release_dates_path",
-        ):
-            _ensure_managed_asset(
-                cache_name,
-                configs["data"]["template"][cache_name],
-            )
-
-    checkpoint_path = resolve_checkpoint_path(configs)
-    explicit_checkpoint = bool(configs.get("load_checkpoint_path", ""))
-
-    if explicit_checkpoint:
-        if not opexists(checkpoint_path):
-            raise FileNotFoundError(
-                f"Given checkpoint path not exist [{checkpoint_path}]"
-            )
-        return
-
-    _ensure_managed_asset(configs.model_name, checkpoint_path)
+        for name in ("obsolete_pdbs_path", "release_dates_path"):
+            assets[name] = configs["data"]["template"][name]
+    for name, path in assets.items():
+        if opexists(path):
+            continue
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        logger.info("Downloading %s from %s to %s", name, URL[name], path)
+        download_from_url(URL[name], path)

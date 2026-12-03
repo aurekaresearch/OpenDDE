@@ -467,7 +467,120 @@ def rdkit_mol_to_atom_info(mol: Chem.Mol) -> dict[str, Any]:
 
     # Atom_array without hydrogens
     atom_info["atom_array"] = rdkit_mol_to_atom_array(mol, removeHs=True)
+    mol.atom_map = {atom.GetProp("name"): atom.GetIdx() for atom in mol.GetAtoms()}
+    mol.ref_conf_id = mol.GetConformer().GetId()
+    mol.ref_mask = np.ones(mol.GetNumAtoms(), dtype=bool)
+    atom_info["mol"] = mol
     return atom_info
+
+
+def _embed_molecule_with_timeout(
+    mol: Chem.Mol,
+    embed_fn: Any,
+    timeout_seconds: float = 90.0,
+    **embed_kwargs: Any,
+) -> int:
+    """Run RDKit conformer embedding in a daemon thread with a timeout."""
+    import queue
+    import threading
+
+    def target(q: queue.Queue) -> None:
+        try:
+            q.put(embed_fn(mol, **embed_kwargs))
+        except Exception as e:
+            q.put(e)
+
+    q: queue.Queue = queue.Queue()
+    t = threading.Thread(target=target, args=(q,))
+    t.daemon = True
+    t.start()
+
+    try:
+        ret_code = q.get(timeout=timeout_seconds)
+    except queue.Empty:
+        raise TimeoutError(
+            "Conformer generation timed out.  "
+            'Please change the "ligand" input format to "CCD_" or "FILE_".'
+        )
+    if isinstance(ret_code, Exception):
+        raise ret_code
+    return ret_code
+
+
+def _find_3d_cip_mismatches(input_mol: Chem.Mol, embedded_mol: Chem.Mol) -> list[int]:
+    """Return heavy-atom indices where embedded 3D stereo disagrees with input SMILES.
+
+    Checks both tetrahedral CIP assignments (including centers whose priority
+    depends on E/Z double-bond stereochemistry) and specified E/Z double bonds.
+    """
+    expected_mol = Chem.Mol(input_mol)
+    Chem.AssignStereochemistry(expected_mol, cleanIt=True, force=True)
+    expected_cip = {
+        atom.GetIdx(): atom.GetProp("_CIPCode")
+        for atom in expected_mol.GetAtoms()
+        if atom.HasProp("_CIPCode")
+    }
+    expected_bond_stereo = {
+        bond.GetIdx(): bond.GetStereo()
+        for bond in expected_mol.GetBonds()
+        if bond.GetStereo() in (Chem.BondStereo.STEREOE, Chem.BondStereo.STEREOZ)
+    }
+    if not expected_cip and not expected_bond_stereo:
+        return []
+
+    observed_mol = Chem.Mol(embedded_mol)
+    conf_id = observed_mol.GetConformer().GetId()
+    Chem.RemoveStereochemistry(observed_mol)
+    Chem.AssignStereochemistryFrom3D(
+        observed_mol, confId=conf_id, replaceExistingTags=True
+    )
+    Chem.AssignStereochemistry(observed_mol, cleanIt=True, force=True)
+
+    mismatches: set[int] = set()
+    for idx, exp_code in expected_cip.items():
+        atom = observed_mol.GetAtomWithIdx(idx)
+        if not atom.HasProp("_CIPCode") or atom.GetProp("_CIPCode") != exp_code:
+            mismatches.add(idx)
+    for bond_idx, exp_stereo in expected_bond_stereo.items():
+        bond = observed_mol.GetBondWithIdx(bond_idx)
+        if bond.GetStereo() != exp_stereo:
+            mismatches.add(bond.GetBeginAtomIdx())
+            mismatches.add(bond.GetEndAtomIdx())
+    return sorted(mismatches)
+
+
+def _ensure_3d_chirality_matches_smiles(
+    input_mol: Chem.Mol,
+    embedded_mol: Chem.Mol,
+    embed_fn: Any,
+    smiles: str,
+    retry_seeds: tuple[int, ...] = (1, 2, 3, 4, 5),
+    timeout_seconds: float = 90.0,
+) -> Chem.Mol:
+    """Verify embedded 3D stereo matches input SMILES, retrying with random coords if needed."""
+    mismatches = _find_3d_cip_mismatches(input_mol, embedded_mol)
+    if not mismatches:
+        return embedded_mol
+
+    for seed in retry_seeds:
+        retry_mol = Chem.AddHs(input_mol)
+        ret_code = _embed_molecule_with_timeout(
+            retry_mol,
+            embed_fn,
+            timeout_seconds=timeout_seconds,
+            useRandomCoords=True,
+            randomSeed=seed,
+        )
+        if ret_code != 0:
+            continue
+        mismatches = _find_3d_cip_mismatches(input_mol, retry_mol)
+        if not mismatches:
+            return retry_mol
+
+    raise ValueError(
+        f"Embedded 3D reference conformer stereochemistry mismatches input SMILES at "
+        f"atom indices {mismatches} for SMILES: {smiles}"
+    )
 
 
 def lig_file_to_atom_info(lig_file_path: str) -> dict[str, Any]:
@@ -485,14 +598,14 @@ def lig_file_to_atom_info(lig_file_path: str) -> dict[str, Any]:
             }
     """
     if lig_file_path.endswith(".mol"):
-        mol = Chem.MolFromMolFile(lig_file_path)
+        mol = Chem.MolFromMolFile(lig_file_path, removeHs=False)
     elif lig_file_path.endswith(".sdf"):
-        suppl = Chem.SDMolSupplier(lig_file_path)
+        suppl = Chem.SDMolSupplier(lig_file_path, removeHs=False)
         mol = next(suppl)
     elif lig_file_path.endswith(".pdb"):
-        mol = Chem.MolFromPDBFile(lig_file_path)
+        mol = Chem.MolFromPDBFile(lig_file_path, removeHs=False)
     elif lig_file_path.endswith(".mol2"):
-        mol = Chem.MolFromMol2File(lig_file_path)
+        mol = Chem.MolFromMol2File(lig_file_path, removeHs=False)
     else:
         raise ValueError(f"Invalid ligand file type: .{lig_file_path.split('.')[-1]}")
     assert mol is not None, (
@@ -503,6 +616,22 @@ def lig_file_to_atom_info(lig_file_path: str) -> dict[str, Any]:
     assert mol.GetConformer().Is3D(), (
         f"3D conformer not found in ligand file: {lig_file_path}"
     )
+    conf_id = mol.GetConformer().GetId()
+    # 3D formats such as PDB omit explicit stereo tags; infer them from 3D coordinates
+    # while explicit hydrogens are still present, then remove Hs for heavy-atom indexing.
+    has_atom_stereo = any(
+        atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
+        for atom in mol.GetAtoms()
+    )
+    if not has_atom_stereo:
+        Chem.AssignStereochemistryFrom3D(mol, confId=conf_id, replaceExistingTags=False)
+    elif any(
+        bond.GetBondType() == Chem.BondType.DOUBLE
+        and bond.GetStereo() == Chem.BondStereo.STEREONONE
+        for bond in mol.GetBonds()
+    ):
+        Chem.DetectBondStereochemistry(mol, conf_id)
+    mol = Chem.RemoveHs(mol)
     atom_info = rdkit_mol_to_atom_info(mol)
     return atom_info
 
@@ -522,41 +651,21 @@ def smiles_to_atom_info(smiles: str) -> dict:
             }
     """
     atom_info = {}
-    mol = Chem.MolFromSmiles(smiles)
-    mol = Chem.AddHs(mol)
-
-    import queue
-    import threading
+    input_mol = Chem.MolFromSmiles(smiles)
+    assert input_mol is not None, f"Failed to parse input SMILES: {smiles}"
+    mol = Chem.AddHs(input_mol)
 
     embed_molecule = cast(Any, AllChem).EmbedMolecule
-
-    def target(mol, q):
-        try:
-            ret = embed_molecule(mol)
-            q.put(ret)
-        except Exception as e:
-            q.put(e)
-
-    q = queue.Queue()
-    t = threading.Thread(target=target, args=(mol, q))
-    t.daemon = True
-    t.start()
-
-    try:
-        ret_code = q.get(timeout=90)
-        if isinstance(ret_code, Exception):
-            raise ret_code
-    except queue.Empty:
-        raise TimeoutError(
-            'Conformer generation timed out.  \
-                Please change the "ligand" input format to "CCD_" or "FILE_".'
-        )
+    ret_code = _embed_molecule_with_timeout(mol, embed_molecule, timeout_seconds=90.0)
 
     if ret_code != 0:
         # retry with random coords
-        ret_code = embed_molecule(mol, useRandomCoords=True)
+        ret_code = _embed_molecule_with_timeout(
+            mol, embed_molecule, timeout_seconds=90.0, useRandomCoords=True
+        )
 
     assert ret_code == 0, f"Conformer generation failed for input SMILES: {smiles}"
+    mol = _ensure_3d_chirality_matches_smiles(input_mol, mol, embed_molecule, smiles)
     atom_info = rdkit_mol_to_atom_info(mol)
     return atom_info
 
@@ -645,6 +754,7 @@ def add_entity_atom_array(single_job_dict: dict) -> dict:
     """
     single_job_dict = copy.deepcopy(single_job_dict)
     sequences = single_job_dict["sequences"]
+    single_job_dict["ccd_mols"] = {}
     smiles_ligand_count = 0
     for entity_info in sequences:
         if info := entity_info.get("proteinChain"):
@@ -658,8 +768,12 @@ def add_entity_atom_array(single_job_dict: dict) -> dict:
             if not info["ligand"].startswith("CCD_"):
                 smiles_ligand_count += 1
                 assert smiles_ligand_count <= 99, "too many smiles ligands"
-                # use lower case res_name (l01, l02, ..., l99) to avoid conflict with CCD code
-                atom_info["atom_array"].res_name[:] = f"l{smiles_ligand_count:02d}"
+                # Use lowercase res_name (l01..l99) to avoid conflict with CCD codes;
+                # geometry_featurizer._CUSTOM_LIGAND_RES_RE relies on this convention.
+                res_name = f"l{smiles_ligand_count:02d}"
+                atom_info["atom_array"].res_name[:] = res_name
+                assert "mol" in atom_info, "failed to build rdkit mol from smiles/files"
+                single_job_dict["ccd_mols"][res_name] = atom_info.pop("mol")
         elif info := entity_info.get("ion"):
             atom_info = build_ligand(entity_info)
         else:

@@ -3,7 +3,7 @@
 import copy
 import os
 from collections import defaultdict
-from typing import Optional, Sequence
+from typing import NamedTuple, Optional, Sequence
 
 import biotite.structure as struc
 import numpy as np
@@ -220,7 +220,7 @@ def _local_coordinate_frame(
     alpha_carbon: np.ndarray,
     oxygen: np.ndarray,
 ) -> np.ndarray | None:
-    """Build an orthonormal frame for one peptide carbonyl group."""
+    """Build an orthonormal frame for one terminal carboxyl group."""
 
     ca_axis = alpha_carbon - carbon
     ca_norm = np.linalg.norm(ca_axis)
@@ -239,8 +239,93 @@ def _local_coordinate_frame(
     return np.column_stack((ca_axis, oxygen_axis, normal_axis))
 
 
-def _repair_terminal_oxt_coordinates(atom_array: AtomArray) -> int:
-    """Rebuild chemically invalid OXT coordinates at free protein C termini."""
+class _OxygenRepairCandidate(NamedTuple):
+    target_name: str
+    pred_anchor: np.ndarray
+    ref_anchor: np.ndarray
+    ref_target: np.ndarray
+    min_distance: float
+    max_distance: float
+
+
+def _distance_in_range(
+    distance: float, min_distance: float, max_distance: float
+) -> bool:
+    """Return True when ``distance`` is finite and in ``[min_distance, max_distance]``."""
+
+    return bool(np.isfinite(distance) and min_distance <= distance <= max_distance)
+
+
+def _rebuild_terminal_oxygen(
+    pred_carbon: np.ndarray,
+    pred_alpha_carbon: np.ndarray,
+    ref_carbon: np.ndarray,
+    ref_alpha_carbon: np.ndarray,
+    candidate: _OxygenRepairCandidate,
+) -> np.ndarray | None:
+    """Rebuild one terminal carboxyl oxygen (``O`` or ``OXT``) from the CCD frame."""
+
+    pred_frame = _local_coordinate_frame(
+        pred_carbon, pred_alpha_carbon, candidate.pred_anchor
+    )
+    ref_frame = _local_coordinate_frame(
+        ref_carbon, ref_alpha_carbon, candidate.ref_anchor
+    )
+    if pred_frame is None or ref_frame is None:
+        return None
+
+    ref_c_target = candidate.ref_target - ref_carbon
+    ref_c_target_distance = float(np.linalg.norm(ref_c_target))
+    ref_o_oxt_distance = float(
+        np.linalg.norm(candidate.ref_target - candidate.ref_anchor)
+    )
+    if not (
+        _distance_in_range(
+            ref_c_target_distance, candidate.min_distance, candidate.max_distance
+        )
+        and np.isfinite(ref_o_oxt_distance)
+        and ref_o_oxt_distance >= _MIN_TERMINAL_O_OXT_DISTANCE
+    ):
+        return None
+
+    rotation = pred_frame @ ref_frame.T
+    rebuilt = (pred_carbon + rotation @ ref_c_target).astype(
+        pred_carbon.dtype, copy=False
+    )
+    rebuilt_c_target_distance = float(np.linalg.norm(rebuilt - pred_carbon))
+    rebuilt_o_oxt_distance = float(np.linalg.norm(rebuilt - candidate.pred_anchor))
+    if not (
+        np.all(np.isfinite(rebuilt))
+        and _distance_in_range(
+            rebuilt_c_target_distance, candidate.min_distance, candidate.max_distance
+        )
+        and np.isfinite(rebuilt_o_oxt_distance)
+        and rebuilt_o_oxt_distance >= _MIN_TERMINAL_O_OXT_DISTANCE
+    ):
+        return None
+    return rebuilt
+
+
+def _has_external_carboxyl_bond(
+    bonds: np.ndarray | None,
+    terminal_mask: np.ndarray,
+    atom_indices: dict[str, int],
+) -> bool:
+    """Return True if terminal C, O, or OXT bonds outside the terminal residue."""
+
+    if bonds is None:
+        return False
+    for atom_name in ("C", "O", "OXT"):
+        atom_index = atom_indices[atom_name]
+        atom_bonds = bonds[np.any(bonds[:, :2] == atom_index, axis=1), :2]
+        bonded_indices = atom_bonds[atom_bonds != atom_index]
+        if np.any(~terminal_mask[bonded_indices]):
+            return True
+    return False
+
+
+def _repair_terminal_carboxyl_oxygen_coordinates(atom_array: AtomArray) -> int:
+    """Rebuild invalid ``O`` or ``OXT`` coordinates at free protein C termini."""
 
     annotations = set(atom_array.get_annotation_categories())
     if not {"mol_type", "ref_pos"}.issubset(annotations):
@@ -268,22 +353,10 @@ def _repair_terminal_oxt_coordinates(atom_array: AtomArray) -> int:
         }
         if any(len(indices) != 1 for indices in atom_matches.values()):
             continue
-        atom_indices = {name: indices[0] for name, indices in atom_matches.items()}
+        atom_indices = {name: int(indices[0]) for name, indices in atom_matches.items()}
 
-        if bonds is not None:
-            has_external_bond = False
-            for atom_index in (
-                atom_indices["C"],
-                atom_indices["O"],
-                atom_indices["OXT"],
-            ):
-                atom_bonds = bonds[np.any(bonds[:, :2] == atom_index, axis=1), :2]
-                bonded_indices = atom_bonds[atom_bonds != atom_index]
-                if np.any(~terminal_mask[bonded_indices]):
-                    has_external_bond = True
-                    break
-            if has_external_bond:
-                continue
+        if _has_external_carboxyl_bond(bonds, terminal_mask, atom_indices):
+            continue
 
         required_indices = np.array(
             [
@@ -300,63 +373,109 @@ def _repair_terminal_oxt_coordinates(atom_array: AtomArray) -> int:
         ref_coordinates = atom_array.ref_pos[required_indices]
         if not np.all(np.isfinite(ref_coordinates)):
             continue
-        if not np.all(np.isfinite(pred_coordinates[:3])):
-            logger.warning(
-                "Skipped terminal OXT repair for chain %s residue %s because "
-                "the predicted C/CA/O coordinates are not finite",
-                chain_id,
-                terminal_res_id,
-            )
-            continue
 
-        c_oxt_distance = np.linalg.norm(pred_coordinates[3] - pred_coordinates[0])
-        o_oxt_distance = np.linalg.norm(pred_coordinates[3] - pred_coordinates[2])
+        pred_c, pred_ca, pred_o, pred_oxt = pred_coordinates
+        c_finite = bool(np.all(np.isfinite(pred_c)))
+        c_o_distance = (
+            float(np.linalg.norm(pred_o - pred_c))
+            if c_finite and np.all(np.isfinite(pred_o))
+            else float("nan")
+        )
+        c_oxt_distance = (
+            float(np.linalg.norm(pred_oxt - pred_c))
+            if c_finite and np.all(np.isfinite(pred_oxt))
+            else float("nan")
+        )
+        o_valid = _distance_in_range(
+            c_o_distance, _MIN_TERMINAL_C_O_DISTANCE, _MAX_TERMINAL_C_O_DISTANCE
+        )
+        oxt_valid = _distance_in_range(
+            c_oxt_distance, _MIN_TERMINAL_C_OXT_DISTANCE, _MAX_TERMINAL_C_OXT_DISTANCE
+        )
+        o_oxt_distance = (
+            float(np.linalg.norm(pred_oxt - pred_o))
+            if o_valid and oxt_valid
+            else float("nan")
+        )
         if (
-            np.isfinite(c_oxt_distance)
-            and _MIN_TERMINAL_C_OXT_DISTANCE
-            <= c_oxt_distance
-            <= _MAX_TERMINAL_C_OXT_DISTANCE
+            o_valid
+            and oxt_valid
             and np.isfinite(o_oxt_distance)
             and o_oxt_distance >= _MIN_TERMINAL_O_OXT_DISTANCE
         ):
             continue
 
-        c_ca_distance = np.linalg.norm(pred_coordinates[1] - pred_coordinates[0])
-        c_o_distance = np.linalg.norm(pred_coordinates[2] - pred_coordinates[0])
-        if not (
-            _MIN_TERMINAL_C_CA_DISTANCE <= c_ca_distance <= _MAX_TERMINAL_C_CA_DISTANCE
-            and _MIN_TERMINAL_C_O_DISTANCE <= c_o_distance <= _MAX_TERMINAL_C_O_DISTANCE
-        ):
+        if not (c_finite and np.all(np.isfinite(pred_ca))):
             logger.warning(
-                "Skipped terminal OXT repair for chain %s residue %s because "
-                "the predicted C-CA/C-O distances are invalid (%.3f/%.3f A)",
+                "Skipped terminal carboxyl oxygen repair for chain %s residue %s "
+                "because the predicted C/CA coordinates are not finite",
+                chain_id,
+                terminal_res_id,
+            )
+            continue
+
+        c_ca_distance = float(np.linalg.norm(pred_ca - pred_c))
+        c_ca_valid = _distance_in_range(
+            c_ca_distance, _MIN_TERMINAL_C_CA_DISTANCE, _MAX_TERMINAL_C_CA_DISTANCE
+        )
+        if not c_ca_valid or (not o_valid and not oxt_valid):
+            logger.warning(
+                "Skipped terminal carboxyl oxygen repair for chain %s residue %s "
+                "because the predicted C-CA/C-O/C-OXT distances are invalid "
+                "(%.3f/%.3f/%.3f A)",
                 chain_id,
                 terminal_res_id,
                 c_ca_distance,
                 c_o_distance,
+                c_oxt_distance,
             )
             continue
 
-        pred_frame = _local_coordinate_frame(*pred_coordinates[:3])
-        ref_frame = _local_coordinate_frame(*ref_coordinates[:3])
-        if pred_frame is None or ref_frame is None:
+        ref_c, ref_ca, ref_o, ref_oxt = ref_coordinates
+        candidates: list[_OxygenRepairCandidate] = []
+        if o_valid:
+            candidates.append(
+                _OxygenRepairCandidate(
+                    target_name="OXT",
+                    pred_anchor=pred_o,
+                    ref_anchor=ref_o,
+                    ref_target=ref_oxt,
+                    min_distance=_MIN_TERMINAL_C_OXT_DISTANCE,
+                    max_distance=_MAX_TERMINAL_C_OXT_DISTANCE,
+                )
+            )
+        if oxt_valid:
+            candidates.append(
+                _OxygenRepairCandidate(
+                    target_name="O",
+                    pred_anchor=pred_oxt,
+                    ref_anchor=ref_oxt,
+                    ref_target=ref_o,
+                    min_distance=_MIN_TERMINAL_C_O_DISTANCE,
+                    max_distance=_MAX_TERMINAL_C_O_DISTANCE,
+                )
+            )
+
+        rebuilt = None
+        target_name = None
+        for candidate in candidates:
+            rebuilt = _rebuild_terminal_oxygen(
+                pred_c, pred_ca, ref_c, ref_ca, candidate
+            )
+            if rebuilt is not None:
+                target_name = candidate.target_name
+                break
+
+        if rebuilt is None or target_name is None:
+            logger.warning(
+                "Skipped terminal carboxyl oxygen repair for chain %s residue %s "
+                "because a valid O/OXT coordinate could not be reconstructed",
+                chain_id,
+                terminal_res_id,
+            )
             continue
 
-        ref_c_oxt = ref_coordinates[3] - ref_coordinates[0]
-        ref_c_oxt_distance = np.linalg.norm(ref_c_oxt)
-        ref_o_oxt_distance = np.linalg.norm(ref_coordinates[3] - ref_coordinates[2])
-        if not (
-            _MIN_TERMINAL_C_OXT_DISTANCE
-            <= ref_c_oxt_distance
-            <= _MAX_TERMINAL_C_OXT_DISTANCE
-            and ref_o_oxt_distance >= _MIN_TERMINAL_O_OXT_DISTANCE
-        ):
-            continue
-
-        rotation = pred_frame @ ref_frame.T
-        atom_array.coord[atom_indices["OXT"]] = (
-            pred_coordinates[0] + rotation @ ref_c_oxt
-        )
+        atom_array.coord[atom_indices[target_name]] = rebuilt
         repaired += 1
 
     return repaired
@@ -373,9 +492,10 @@ def save_structure_cif(
     """
     Save the predicted structure to a CIF file.
 
-    Before serialization, chemically invalid OXT coordinates at free protein
-    C termini are rebuilt from the CCD reference geometry when the predicted
-    C/CA/O anchor geometry is valid. Caller-owned coordinates are not modified.
+    Before serialization, chemically invalid ``O`` or ``OXT`` coordinates at
+    free protein C termini are rebuilt from the CCD reference geometry when the
+    predicted ``C``/``CA`` and remaining carboxyl oxygen anchor geometry is
+    valid. Caller-owned coordinates are not modified.
 
     Args:
         atom_array (AtomArray): The original AtomArray containing the structure.
@@ -388,11 +508,14 @@ def save_structure_cif(
     pred_atom_array = copy.deepcopy(atom_array)
     pred_pose = pred_coordinate.detach().cpu().numpy().copy()
     pred_atom_array.coord = pred_pose
-    repaired_oxt_count = _repair_terminal_oxt_coordinates(pred_atom_array)
-    if repaired_oxt_count:
+    repaired_oxygen_count = _repair_terminal_carboxyl_oxygen_coordinates(
+        pred_atom_array
+    )
+    if repaired_oxygen_count:
         logger.warning(
-            "Rebuilt %d invalid terminal OXT coordinate(s) before saving %s",
-            repaired_oxt_count,
+            "Rebuilt %d invalid terminal carboxyl oxygen coordinate(s) "
+            "before saving %s",
+            repaired_oxygen_count,
             output_fpath,
         )
     save_atoms_to_cif(

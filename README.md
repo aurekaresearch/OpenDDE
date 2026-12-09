@@ -24,7 +24,7 @@ OpenDDE is an open-source, all-atom biomolecular foundation model that turns co-
 - **2026-12-01: We release OpenDDE 2.0.0 (`opendde_v2`)! Read the [technical report](assets/OpenDDE_v2.pdf).**
   - 1B-parameter model for all-atom structure prediction, constraint-conditioned co-folding, and *de novo* binder design.
   - Includes optional `OpenDDE-Kernel` acceleration ([docs/kernels.md](docs/kernels.md)) and a minimal finetuning entry point ([runner/finetune.py](runner/finetune.py)).
-  - Model weights on Hugging Face: [opendde_v2.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt) (cofold) | [opendde_v2_co.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2_co.pt) (cofold & design).
+  - Model weights on Hugging Face: [**opendde_v2_co.pt**](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2_co.pt) (**recommended, cofold & design**) | [opendde_v2.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt) (cofold only).
   - Official v2 Docker image with built-in `OpenDDE-Kernel` GPU acceleration: `docker pull aurekaresearch/opendde:v2`.
   - License: [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md).
 

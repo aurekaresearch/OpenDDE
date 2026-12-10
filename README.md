@@ -107,8 +107,8 @@ Released checkpoints:
 
 | Checkpoint | Model | License | Use case | Download |
 | --- | --- | --- | --- | --- |
-| `opendde_v2.pt` | `opendde_v2` (default) | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) | 1B-parameter general-purpose checkpoint with constraint-conditioned prediction. | [opendde_v2.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt) |
-| `opendde_v2_co.pt` | `opendde_v2` | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) | 1B-parameter v2 checkpoint specifically optimized for *de novo* binder and backbone design. | [opendde_v2_co.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2_co.pt) |
+| `opendde_v2_co.pt` | `opendde_v2` (recommended) | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) | 1B-parameter v2 checkpoint for co-folding and *de novo* biologics design. | [opendde_v2_co.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2_co.pt) |
+| `opendde_v2.pt` | `opendde_v2` | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) | 1B-parameter general-purpose checkpoint with co-folding and constraint-conditioned prediction. | [opendde_v2.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt) |
 | `opendde.pt` | `opendde_v1` | [Apache-2.0](LICENSE) | General-purpose v1 checkpoint. | [opendde.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde.pt) |
 | `opendde_abag.pt` | `opendde_v1` | [Apache-2.0](LICENSE) | v1 checkpoint tuned on antibody–antigen complexes. | [opendde_abag.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde_abag.pt) |
 

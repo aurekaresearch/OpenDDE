@@ -22,8 +22,8 @@ them with the atom indices used by the BioTite `AtomArray`.
 
 """
 
-import copy
 import functools
+import re
 from collections import defaultdict
 from itertools import chain, combinations
 from typing import Optional
@@ -207,25 +207,71 @@ class GeometryFeaturizer:
             All values are Python lists.
         """
         all_features = {feature_name: [] for feature_name in RDKIT_GEOMETRY_FEATURES}
+        ccd_mols_dict = dict(self.ccd_mols) if self.ccd_mols else {}
+        # Cache custom ligand features per call so job-specific Chem.Mol instances
+        # stay isolated from the shared CCD lru_cache and are released after featurization.
+        custom_ligand_cache: dict[
+            str, tuple[dict, dict, list[tuple[int, list[int]]]]
+        ] = {}
         starts = get_residue_starts(self.atom_array, add_exclusive_stop=True)
         for start, stop in zip(starts[:-1], starts[1:]):
             res_name = self.atom_array.res_name[start]
             is_hetero = self.atom_array.hetero[start]
             if self.exclude_std_residue and res_name in STD_RESIDUES and not is_hetero:
                 continue
-            ref_info = get_ccd_ref_info(
-                res_name, ccd_mols=self.ccd_mols, return_atomic_number=True
-            )
-            if not ref_info:
-                continue
-            # Skip residues containing metal atoms
-            if any(
-                at_num in METAL_ATOMIC_NUMBERS for at_num in ref_info["atomic_number"]
-            ):
-                continue
-            features = copy.deepcopy(
-                get_ccd_geometry_features(res_name, ccd_mols=self.ccd_mols)
-            )
+            is_custom_ligand = _is_custom_ligand_residue(res_name, ccd_mols_dict)
+            if res_name in ccd_mols_dict:
+                if res_name not in custom_ligand_cache:
+                    custom_mol = ccd_mols_dict[res_name]
+                    ref_info = _get_custom_ligand_ref_info(custom_mol)
+                    if not ref_info:
+                        raise ValueError(
+                            f"Missing RDKit geometry reference for custom ligand residue "
+                            f"{res_name!r}; ensure custom SMILES/FILE ligands are registered in ccd_mols."
+                        )
+                    has_metal = any(
+                        at_num in METAL_ATOMIC_NUMBERS
+                        for at_num in ref_info["atomic_number"]
+                    )
+                    if has_metal:
+                        features = {}
+                        expected_chiral_specs: list[tuple[int, list[int]]] = []
+                    else:
+                        features = _extract_geometry_features_from_mol(
+                            custom_mol, res_name, raise_on_error=True
+                        )
+                        expected_chiral_specs = _get_specified_tetrahedral_centers(
+                            custom_mol
+                        )
+                    custom_ligand_cache[res_name] = (
+                        ref_info,
+                        features,
+                        expected_chiral_specs,
+                    )
+                ref_info, features, expected_chiral_specs = custom_ligand_cache[
+                    res_name
+                ]
+                if not features:
+                    continue
+            else:
+                ref_info = get_ccd_ref_info(
+                    res_name, ccd_mols=None, return_atomic_number=True
+                )
+                if not ref_info:
+                    if is_custom_ligand:
+                        raise ValueError(
+                            f"Missing RDKit geometry reference for custom ligand residue "
+                            f"{res_name!r}; ensure custom SMILES/FILE ligands are registered in ccd_mols."
+                        )
+                    continue
+                # Skip residues containing metal atoms
+                if any(
+                    at_num in METAL_ATOMIC_NUMBERS
+                    for at_num in ref_info["atomic_number"]
+                ):
+                    continue
+                features = get_ccd_geometry_features(res_name, ccd_mols=None)
+                expected_chiral_specs = []
             # Map from CCD atom name -> RDKit atom index -> AtomArray global index.
             idx_mol_to_atom_array = {
                 ref_info["atom_map"][atom_name]: idx.item()
@@ -233,6 +279,7 @@ class GeometryFeaturizer:
                     self.atom_array.atom_name[start:stop], np.arange(start, stop)
                 )
             }
+            mapped_chiral_centers: set[int] = set()
             for feature_name in [
                 "pairwise_distance",
                 "experimental_torsion",
@@ -246,6 +293,8 @@ class GeometryFeaturizer:
                 for feature_index, atom_indices in enumerate(features[atom_index_key]):
                     # Keep only constraints whose atoms exist in this residue.
                     if all([i in idx_mol_to_atom_array for i in atom_indices]):
+                        if feature_name == "chiral":
+                            mapped_chiral_centers.add(atom_indices[3])
                         atom_indices = [idx_mol_to_atom_array[i] for i in atom_indices]
                         keep_feature_index.append(feature_index)
                         all_features[atom_index_key].append(atom_indices)
@@ -258,7 +307,78 @@ class GeometryFeaturizer:
                     all_features[value_key].extend(
                         [features[value_key][i] for i in keep_feature_index]
                     )
+            if is_custom_ligand and res_name in ccd_mols_dict:
+                _validate_custom_ligand_chiral_constraints(
+                    res_name,
+                    expected_chiral_specs,
+                    idx_mol_to_atom_array,
+                    mapped_chiral_centers,
+                )
         return all_features
+
+
+# Matches custom SMILES/FILE ligand residue names assigned by json_parser.add_entity_atom_array.
+_CUSTOM_LIGAND_RES_RE = re.compile(r"l\d{2}")
+_TETRAHEDRAL_CHIRAL_TAGS = (
+    Chem.ChiralType.CHI_TETRAHEDRAL_CCW,
+    Chem.ChiralType.CHI_TETRAHEDRAL_CW,
+)
+
+
+def _is_custom_ligand_residue(
+    res_name: str, ccd_mols_dict: dict[str, Chem.Mol]
+) -> bool:
+    """Return True for custom SMILES/FILE ligand residues (l01..l99 or in ccd_mols)."""
+    return bool(_CUSTOM_LIGAND_RES_RE.fullmatch(str(res_name))) or (
+        res_name in ccd_mols_dict
+    )
+
+
+def _get_custom_ligand_ref_info(mol: Optional[Chem.Mol]) -> dict:
+    """Extract atom_map and atomic numbers from a custom ligand Mol without permutation RNG."""
+    if mol is None or mol.GetNumAtoms() == 0:
+        return {}
+    return {
+        "atom_map": mol.atom_map,
+        "atomic_number": np.array([atom.GetAtomicNum() for atom in mol.GetAtoms()]),
+    }
+
+
+def _get_specified_tetrahedral_centers(mol: Chem.Mol) -> list[tuple[int, list[int]]]:
+    """Return (center_idx, neighbor_indices) for specified 3/4-coordinate tetrahedral centers."""
+    ref_mol = Chem.Mol(mol)
+    ref_mol.UpdatePropertyCache(strict=False)
+    Chem.AssignStereochemistry(ref_mol, force=True, cleanIt=True)
+
+    centers: list[tuple[int, list[int]]] = []
+    for atom in ref_mol.GetAtoms():
+        if atom.GetChiralTag() not in _TETRAHEDRAL_CHIRAL_TAGS:
+            continue
+        if not (3 <= atom.GetDegree() <= 4):
+            continue
+        centers.append((atom.GetIdx(), [nb.GetIdx() for nb in atom.GetNeighbors()]))
+    return centers
+
+
+def _validate_custom_ligand_chiral_constraints(
+    res_name: str,
+    expected_chiral_specs: list[tuple[int, list[int]]],
+    idx_mol_to_atom_array: dict[int, int],
+    mapped_chiral_centers: set[int],
+) -> None:
+    """Raise if any specified tetrahedral center on a custom ligand lacks a TFG constraint."""
+    expected_centers = {
+        center_idx
+        for center_idx, neighbor_indices in expected_chiral_specs
+        if center_idx in idx_mol_to_atom_array
+        and sum(nb_idx in idx_mol_to_atom_array for nb_idx in neighbor_indices) >= 3
+    }
+    missing_centers = sorted(expected_centers - mapped_chiral_centers)
+    if missing_centers:
+        raise ValueError(
+            f"Custom ligand residue {res_name!r} is missing TFG chiral constraints "
+            f"for specified tetrahedral center indices {missing_centers}."
+        )
 
 
 def build_angle_triples_from_bonds(bond_index: np.ndarray) -> np.ndarray:
@@ -594,6 +714,36 @@ def extract_stereo_bond_from_mol(mol):
     }
 
 
+def _extract_geometry_features_from_mol(
+    mol: Optional[Chem.Mol], ccd_code: str, *, raise_on_error: bool = False
+) -> dict:
+    """Extract local-index RDKit geometry constraints from a single Mol."""
+    try:
+        if mol is None:
+            raise ValueError(f"RDKit Mol is None for residue {ccd_code!r}")
+        work_mol = Chem.Mol(mol)
+        work_mol.UpdatePropertyCache(strict=False)
+        Chem.AssignStereochemistry(work_mol, force=True, cleanIt=True)
+        Chem.GetSymmSSSR(work_mol)
+        features = {
+            **extract_pairwise_distance_bounds_from_mol(work_mol),
+            **extract_experimental_torsion_from_mol(work_mol),
+            **extract_chiral_dihedral_from_mol(work_mol),
+            **extract_linear_triple_bond_from_mol(work_mol),
+            **extract_stereo_bond_from_mol(work_mol),
+            **extract_planar_improper_from_mol(work_mol),
+        }
+    except Exception:
+        if raise_on_error:
+            raise
+        logger.warning(
+            f"Warning: mol {ccd_code} compute geometry feature from mol failed, return empty features"
+        )
+        features = {feature_name: [] for feature_name in RDKIT_GEOMETRY_FEATURES}
+
+    return features
+
+
 @functools.lru_cache
 def get_ccd_geometry_features(
     ccd_code: str, ccd_mols: Optional[tuple[tuple[str, Chem.Mol]]] = None
@@ -609,30 +759,9 @@ def get_ccd_geometry_features(
         ccd_mols_dict = {k: v for k, v in ccd_mols}
 
     # `ccd_mols` is passed as a tuple so this function can be cached.
-    if ccd_code in ccd_mols_dict:
-        mol = copy.deepcopy(ccd_mols_dict[ccd_code])
-    else:
-        mol = copy.deepcopy(get_component_rdkit_mol(ccd_code))
-
-    try:
-        mol.UpdatePropertyCache(strict=False)
-        Chem.AssignStereochemistry(mol, force=True, cleanIt=True)
-        Chem.GetSymmSSSR(mol)
-        features = {
-            **extract_pairwise_distance_bounds_from_mol(mol),
-            **extract_experimental_torsion_from_mol(mol),
-            **extract_chiral_dihedral_from_mol(mol),
-            **extract_linear_triple_bond_from_mol(mol),
-            **extract_stereo_bond_from_mol(mol),
-            **extract_planar_improper_from_mol(mol),
-        }
-    except Exception:
-        logger.warning(
-            f"Warning: mol {ccd_code} compute geometry feature from mol failed, return empty features"
-        )
-        features = {feature_name: [] for feature_name in RDKIT_GEOMETRY_FEATURES}
-
-    return features
+    is_custom = ccd_code in ccd_mols_dict
+    mol = ccd_mols_dict[ccd_code] if is_custom else get_component_rdkit_mol(ccd_code)
+    return _extract_geometry_features_from_mol(mol, ccd_code, raise_on_error=is_custom)
 
 
 class DSU:

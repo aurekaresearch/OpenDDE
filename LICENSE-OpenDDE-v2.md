@@ -161,4 +161,4 @@ Aureka may publish official guidance, including FAQs and examples, on how this L
 This License is governed by the laws of the State of Delaware.
 
 ### Existing agreements and contact
-This License does not amend a separate effective agreement or retroactively revoke rights previously granted. Notices and requests for External Model Service agreements may be submitted through Aureka’s official contact channel identified with the OpenDDE-v2 release, currently `ai@aureka.com`.
+This License does not amend a separate effective agreement or retroactively revoke rights previously granted. Notices and requests for External Model Service agreements may be submitted through Aureka’s official contact channel identified with the OpenDDE-v2 release, currently `ai@aurekabio.com`.

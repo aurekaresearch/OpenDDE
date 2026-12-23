@@ -125,6 +125,10 @@ class InferenceFeaturizer:
             dummy_feats=dummy_feats,
         )
 
+        # v1 used one gap row followed by zero padding when templates were disabled.
+        if not self.use_template and self.configs.get("model_name") == "opendde_v1":
+            features_dict["template_aatype"][1:] = 0
+
         # Transform to right data type
         feat = data_type_transform(feat_or_label_dict=features_dict)
         centre_atoms = atom_array[

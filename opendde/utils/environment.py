@@ -401,7 +401,7 @@ def _runtime_recommendation(
             )
         return (
             "PyTorch CUDA inference is available with torch triangle kernels. "
-            "For optional Linux x86_64 OpenDDE-Kernel and cuEquivariance kernels, "
+            "For OpenDDE-Kernel on Linux x86_64 or aarch64, "
             'run: python -m pip install "opendde[gpu]" or '
             'uv pip install "opendde[gpu]".'
         )
@@ -469,8 +469,8 @@ def format_doctor_report() -> str:
             "- Standard PyPI install: python -m pip install opendde",
             '- Standard PyPI GPU extra: python -m pip install "opendde[gpu]"',
             "- Validated CPU backend: uv pip install --torch-backend cpu opendde",
-            "- Validated Linux x86_64 GPU stack (OpenDDE-Kernel + cuEquivariance "
-            'CUDA 13.0): uv pip install "opendde[gpu]"',
+            "- Linux x86_64 and aarch64 GPU support (OpenDDE-Kernel, CUDA 13.0, "
+            'cuEquivariance on x86_64 only): uv pip install "opendde[gpu]"',
             "- Optional automatic PyTorch backend: uv pip install "
             "--torch-backend auto opendde",
             "- PyPI publishes one OpenDDE package. uv can select the PyTorch "

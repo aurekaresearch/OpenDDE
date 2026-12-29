@@ -3,6 +3,8 @@
 
 import builtins
 import json
+import os
+import platform
 import sys
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
@@ -81,6 +83,38 @@ def test_installed_opendde_kernel_auto_activates_for_v2(monkeypatch):
         ("body", "opendde_v2"),
         ("exit", "opendde_v2"),
     ]
+
+
+@pytest.mark.parametrize(
+    "machine,world_size,fallback,profile",
+    [
+        ("aarch64", "1", "torch", None),
+        ("aarch64", "2", "torch", "baseline"),
+        ("x86_64", "2", None, None),
+    ],
+)
+def test_kernel_arm64_defaults_are_scoped(
+    monkeypatch, machine, world_size, fallback, profile
+):
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.setenv("WORLD_SIZE", world_size)
+    monkeypatch.setenv("OPENDDE_KERNEL", "auto")
+    monkeypatch.delenv("LIFERNEL_FALLBACK_BACKEND", raising=False)
+    monkeypatch.delenv("LIFERNEL_CP_INFERENCE_PROFILE", raising=False)
+
+    @contextmanager
+    def fake_context(_configs):
+        assert os.getenv("LIFERNEL_FALLBACK_BACKEND") == fallback
+        assert os.getenv("LIFERNEL_CP_INFERENCE_PROFILE") == profile
+        yield
+
+    _install_fake_opendde_kernel(monkeypatch, fake_context)
+    cfg = SimpleNamespace(model_name="opendde_v2", device="auto")
+    with inference.opendde_kernel_inference_context(cfg):
+        pass
+    assert "LIFERNEL_FALLBACK_BACKEND" not in os.environ
+    assert "LIFERNEL_CP_INFERENCE_PROFILE" not in os.environ
 
 
 def test_installed_opendde_kernel_delegates_disable_flag(monkeypatch):

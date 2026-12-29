@@ -3,14 +3,14 @@
 ![OpenDDE-v2 Benchmarks](assets/opendde_v2_benchmarks.png)
 <p align="center"><em>OpenDDE-v2 structure prediction.</em></p>
 
-![Version](https://img.shields.io/badge/version-2.0.0-blue)
+![Version](https://img.shields.io/badge/version-2.0.1-blue)
 ![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue)
 ![Code License](https://img.shields.io/badge/code%20%26%20v1-Apache--2.0-green)
 ![v2 Weights License](https://img.shields.io/badge/v2%20weights-OpenDDE--v2%20Community%20License-blueviolet)
 [![Hugging Face](https://img.shields.io/badge/Hugging%20Face-OpenDDE-yellow)](https://huggingface.co/aurekaresearch/OpenDDE)
 [![Slack](https://img.shields.io/badge/Slack-Join%20Community-4A154B)](https://join.slack.com/t/opendde/shared_invite/zt-4ivezia4h-RKMaBPm~c92C__YOztPKHA)
 
-OpenDDE is an open-source, all-atom biomolecular foundation model that turns co-folding into a scalable engine for structure prediction, constraint-conditioned modeling, and *de novo* binder design in drug discovery.
+OpenDDE is an open-source, all-atom biomolecular foundation model that turns co-folding into a scalable engine for structure prediction, constraint-conditioned modeling, and _de novo_ binder design in drug discovery.
 
 ![De Novo Antibody Design Across 9 Targets](assets/opendde_antibody_9targets.png)
 <p align="center"><em>De novo antibody design across nine therapeutic targets.</em></p>
@@ -22,23 +22,27 @@ OpenDDE is an open-source, all-atom biomolecular foundation model that turns co-
 
 - **Join the OpenDDE community on [Slack](https://join.slack.com/t/opendde/shared_invite/zt-4ivezia4h-RKMaBPm~c92C__YOztPKHA).**
 - **2026-12-01: We release OpenDDE 2.0.0 (`opendde_v2`)! Read the [technical report](assets/OpenDDE_v2.pdf).**
-  - 1B-parameter model for all-atom structure prediction, constraint-conditioned co-folding, and *de novo* binder design.
-  - Includes optional `OpenDDE-Kernel` acceleration ([docs/kernels.md](docs/kernels.md)) and a minimal finetuning entry point ([runner/finetune.py](runner/finetune.py)).
-  - Model weights on Hugging Face: [**opendde_v2_co.pt**](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2_co.pt) (**recommended, cofold & design**) | [opendde_v2.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt) (cofold only).
-  - Official v2 Docker image with built-in `OpenDDE-Kernel` GPU acceleration: `docker pull aurekaresearch/opendde:v2`.
-  - License: [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md).
+    - 1B-parameter model for all-atom structure prediction, constraint-conditioned co-folding, and _de novo_ binder design.
+    - Includes optional `OpenDDE-Kernel` acceleration ([docs/kernels.md](docs/kernels.md)) and a minimal finetuning entry point ([runner/finetune.py](runner/finetune.py)).
+    - Model weights on Hugging Face: [**opendde_v2_co.pt**](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2_co.pt) (**recommended, cofold & design**) | [opendde_v2.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt) (cofold only).
+    - Official v2 Docker image with built-in `OpenDDE-Kernel` GPU acceleration: `docker pull aurekaresearch/opendde:v2`.
+    - License: [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md).
 
 - **2026-10-09: We release OpenDDE v1.2.0 with constraint-guided (conditional) inference! Read the [technical report](assets/OpenDDE_Conditional_Inference.pdf).**
-  - Steer the sampler with partial knowledge of an antibody–antigen interface (contacts, movable chains, epitope) via `--use_tfg_guidance true`, without changing the weights. See [docs/tfg_constraint_guidance.md](docs/tfg_constraint_guidance.md).
+    - Steer the sampler with partial knowledge of an antibody–antigen interface (contacts, movable chains, epitope) via `--use_tfg_guidance true`, without changing the weights. See [docs/tfg_constraint_guidance.md](docs/tfg_constraint_guidance.md).
 
 - **2026-07-03: We release OpenDDE-preview (co-folding)! Read the [technical report](https://arxiv.org/abs/2607.03787) and visit the [website](https://aurekaresearch.github.io/OpenDDE-Website).**
-  - Model weights can be downloaded from Hugging Face: [opendde.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde.pt) | [opendde_abag.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde_abag.pt).
-  - The v1 Docker image can be pulled with `docker pull aurekaresearch/opendde:v1`.
-  - The [2026ARK-AB Benchmark](benchmarks/2026ARK_AB) is now available.
+    - Model weights can be downloaded from Hugging Face: [opendde.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde.pt) | [opendde_abag.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde_abag.pt).
+    - The v1 Docker image can be pulled with `docker pull aurekaresearch/opendde:v1`.
+    - The [2026ARK-AB Benchmark](benchmarks/2026ARK_AB) is now available.
 
 ## Installation
 
-OpenDDE 2.0.0 supports CPython `3.12`, `3.13`, and `3.14` (with Linux `x86_64` GPU acceleration via PyTorch `2.12` / CUDA `13.0` and `opendde-kernel` directly from PyPI). Choose Docker or source installation with [`uv`](https://docs.astral.sh/uv/getting-started/installation/).
+OpenDDE 2.0.1 supports CPython 3.12–3.14. On Linux x86_64 and ARM64 (`aarch64`), upgrade from PyPI to install [OpenDDE-Kernel](docs/kernels.md#opendde-kernel-optional) with PyTorch 2.12.1 and CUDA 13.0.
+
+```bash
+python -m pip install --upgrade "opendde[gpu]==2.0.1"
+```
 
 ### Use Docker
 
@@ -71,7 +75,7 @@ CPU:
 uv pip install --python .venv --torch-backend cpu -e .
 ```
 
-NVIDIA GPU (Linux `x86_64`, installs `opendde-kernel` and PyTorch CUDA 13.0 directly from PyPI):
+NVIDIA GPU (Linux `x86_64` or `aarch64`, installs `opendde-kernel` and PyTorch CUDA 13.0 directly from PyPI):
 
 ```bash
 uv pip install --python .venv -e ".[gpu]"
@@ -105,12 +109,12 @@ bash scripts/download_opendde_data.sh --skip-search-database
 
 Released checkpoints:
 
-| Checkpoint | Model | License | Use case | Download |
-| --- | --- | --- | --- | --- |
-| `opendde_v2_co.pt` | `opendde_v2` (recommended) | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) | 1B-parameter v2 checkpoint for co-folding and *de novo* biologics design. | [opendde_v2_co.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2_co.pt) |
-| `opendde_v2.pt` | `opendde_v2` | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) | 1B-parameter general-purpose checkpoint with co-folding and constraint-conditioned prediction. | [opendde_v2.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt) |
-| `opendde.pt` | `opendde_v1` | [Apache-2.0](LICENSE) | General-purpose v1 checkpoint. | [opendde.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde.pt) |
-| `opendde_abag.pt` | `opendde_v1` | [Apache-2.0](LICENSE) | v1 checkpoint tuned on antibody–antigen complexes. | [opendde_abag.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde_abag.pt) |
+| Checkpoint         | Model                      | License                                               | Use case                                                                                       | Download                                                                                                                                           |
+| ------------------ | -------------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `opendde_v2_co.pt` | `opendde_v2` (recommended) | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) | 1B-parameter v2 checkpoint for co-folding and _de novo_ biologics design.                      | [opendde_v2_co.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2_co.pt) |
+| `opendde_v2.pt`    | `opendde_v2`               | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) | 1B-parameter general-purpose checkpoint with co-folding and constraint-conditioned prediction. | [opendde_v2.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt)       |
+| `opendde.pt`       | `opendde_v1`               | [Apache-2.0](LICENSE)                                 | General-purpose v1 checkpoint.                                                                 | [opendde.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde.pt)             |
+| `opendde_abag.pt`  | `opendde_v1`               | [Apache-2.0](LICENSE)                                 | v1 checkpoint tuned on antibody–antigen complexes.                                             | [opendde_abag.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v1/opendde_abag.pt)   |
 
 Inference loads `$OPENDDE_ROOT_DIR/checkpoint/opendde_v2.pt` by default for `-n opendde_v2` (and `opendde.pt` for `-n opendde_v1`), or an explicit path via `--load_checkpoint_path` (e.g. `-n opendde_v2 --load_checkpoint_path "$OPENDDE_ROOT_DIR/checkpoint/opendde_v2_co.pt"` for design). See [docs/checkpoints.md](docs/checkpoints.md) and [docs/supported_models.md](docs/supported_models.md) for details.
 
@@ -120,18 +124,18 @@ Save this minimal input as `tiny.json`:
 
 ```json
 [
-  {
-    "name": "tiny",
-    "modelSeeds": [101],
-    "sequences": [
-      {
-        "proteinChain": {
-          "sequence": "ACDEFGHIK",
-          "count": 1
-        }
-      }
-    ]
-  }
+    {
+        "name": "tiny",
+        "modelSeeds": [101],
+        "sequences": [
+            {
+                "proteinChain": {
+                    "sequence": "ACDEFGHIK",
+                    "count": 1
+                }
+            }
+        ]
+    }
 ]
 ```
 
@@ -166,10 +170,10 @@ For production runs, enable `--use_msa true`, `--use_template true`, or `--use_r
 
 OpenDDE supports two independent constraint mechanisms per job:
 
-| Mechanism | JSON key | Supported models | CLI flag | Kinds |
-| --- | --- | --- | --- | --- |
-| `constraint_embedder` (trunk conditioning) | `distance_constraint` | `opendde_v2` only (`opendde_v1` raises an error) | None | `site`, `pair` |
-| Training-Free Guidance (TFG, diffusion steering) | `constraint` | `opendde_v2` and `opendde_v1` | `--use_tfg_guidance true` | `contact`, `movable_chains`, `epitope` |
+| Mechanism                                        | JSON key              | Supported models                                 | CLI flag                  | Kinds                                  |
+| ------------------------------------------------ | --------------------- | ------------------------------------------------ | ------------------------- | -------------------------------------- |
+| `constraint_embedder` (trunk conditioning)       | `distance_constraint` | `opendde_v2` only (`opendde_v1` raises an error) | None                      | `site`, `pair`                         |
+| Training-Free Guidance (TFG, diffusion steering) | `constraint`          | `opendde_v2` and `opendde_v1`                    | `--use_tfg_guidance true` | `contact`, `movable_chains`, `epitope` |
 
 Run the bundled `distance_constraint` examples (`opendde_v2`):
 
@@ -254,8 +258,7 @@ Use `<command> --help` for command-specific options.
 - [Checkpoints](docs/checkpoints.md)
 - [Supported models](docs/supported_models.md)
 - [Tutorial](docs/tutorial.md)
-- [Release notes (2.0.0)](docs/releases/2.0.0.md)
-- [Changelog](CHANGELOG.md)
+- [Changelog](CHANGELOG.md) · [OpenDDE v2 release notes](docs/releases/2.0.0.md)
 
 ## Citation and Acknowledgements
 
@@ -274,10 +277,10 @@ OpenDDE builds on ideas and components from the AlphaFold 3 ecosystem, including
 
 ## License
 
-| Component | License |
-| --- | --- |
-| Inference codebase, tooling, documentation, and `opendde_v1` weights (`opendde.pt`, `opendde_abag.pt`) | [Apache-2.0](LICENSE) |
-| `opendde_v2` weights (`opendde_v2.pt`, `opendde_v2_co.pt`), their use, and model derivatives | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) |
+| Component                                                                                              | License                                               |
+| ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| Inference codebase, tooling, documentation, and `opendde_v1` weights (`opendde.pt`, `opendde_abag.pt`) | [Apache-2.0](LICENSE)                                 |
+| `opendde_v2` weights (`opendde_v2.pt`, `opendde_v2_co.pt`), their use, and model derivatives           | [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) |
 
 Key points of the [OpenDDE-v2 Community License](LICENSE-OpenDDE-v2.md) for `opendde_v2` weights:
 

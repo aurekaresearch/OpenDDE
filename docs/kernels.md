@@ -40,8 +40,21 @@ python runner/batch_inference.py pred \
 
 ## OpenDDE-Kernel (optional)
 
+On Linux x86_64 and ARM64 (`aarch64`), `opendde[gpu]` installs
+`opendde-kernel>=1.1.1,<2`. The prebuilt wheels require glibc 2.34 or newer on
+x86_64 and 2.38 or newer on ARM64. See the [Kernel installation guide](https://github.com/aurekaresearch/OpenDDE-Kernel/blob/main/docs/INSTALLATION.md)
+for CUDA and system library requirements.
+
+Kernel 1.1.1 supports compatible OpenDDE 2.x releases, including 2.0.1.
+Upgrade from Kernel 1.1.0 before using the separate `opendde-kernel` command
+with mixed inputs, `--portable`, or `--cp-low-memory` on OpenDDE 2.0.1.
+The cuEquivariance backend remains specific to Linux x86_64. On Linux ARM64,
+OpenDDE keeps Kernel acceleration enabled and uses PyTorch for fallback
+operations. Multi-GPU inference defaults to the `baseline` context-parallel
+profile because the portable profiles require cuEquivariance.
+
 When [`opendde-kernel`](https://github.com/aurekaresearch/OpenDDE-Kernel) is
-installed alongside OpenDDE on Linux `x86_64` with an NVIDIA GPU (Compute
+installed alongside OpenDDE on Linux `x86_64` or `aarch64` with an NVIDIA GPU (Compute
 Capability ≥ 8.0), standard `opendde_v2` inference commands (`opendde pred`,
 `python runner/batch_inference.py pred`, and `python runner/inference.py`)
 **automatically** activate it through

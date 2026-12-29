@@ -3,11 +3,12 @@
 import json
 import logging
 import os
+import platform
 import random
 import time
 import traceback
 from collections.abc import Collection, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from os.path import join as opjoin
 from typing import Any
 
@@ -279,7 +280,24 @@ def opendde_kernel_inference_context(configs: OpenDDEConfig):
         yield
         return
 
-    with context_factory(configs):
+    with ExitStack() as stack:
+        if (
+            switch != "0"
+            and getattr(configs, "device", None) in ("auto", "cuda")
+            and platform.system() == "Linux"
+            and platform.machine().lower() in ("aarch64", "arm64")
+        ):
+            # Kernel 1.1.1 defaults to cuEq, which is unavailable on ARM64.
+            # Its portable CP profiles also require cuEq for fallback operators.
+            defaults = {"LIFERNEL_FALLBACK_BACKEND": "torch"}
+            if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+                defaults["LIFERNEL_CP_INFERENCE_PROFILE"] = "baseline"
+            for key, value in defaults.items():
+                if key not in os.environ:
+                    os.environ[key] = value
+                    stack.callback(os.environ.pop, key, None)
+
+        stack.enter_context(context_factory(configs))
         yield
 
 

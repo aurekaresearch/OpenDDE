@@ -4,10 +4,11 @@ These tests pin how inference builds the template and MSA inputs, and that it
 agrees with the training side. The model only sees these features, so a change
 here silently changes every prediction without raising an error.
 
-Template (no template is the default, ``use_template=False``): training feeds 4
+For v2 (no template is the default, ``use_template=False``): training feeds 4
 empty templates, ``template_aatype`` all 31 (gap), every atom/geometry feature
 zero, ``template_token_mask`` all False. Inference must feed the same; the
-template embedder runs on them even without templates.
+template embedder runs on them even without templates. With templates disabled,
+v1 expects one gap row followed by zero padding.
 
 MSA: the inference assembly is the one training uses (``FeatureAssemblyLine``);
 layout is paired rows first (the query only, without paired MSA), then the
@@ -160,6 +161,7 @@ def _features(
     atom_array,
     sequences,
     *,
+    model_name=None,
     use_msa=True,
     use_template=False,
     online_template_featurizer=None,
@@ -171,7 +173,9 @@ def _features(
         SampleDictToFeatures, "get_atom_array", lambda _self: atom_array
     )
     job_featurizer = object.__new__(InferenceFeaturizer)
-    job_featurizer.configs = build_inference_config(fill_required_with_null=True)
+    job_featurizer.configs = build_inference_config(
+        model_name=model_name, fill_required_with_null=True
+    )
     job_featurizer.use_msa = use_msa
     job_featurizer.use_template = use_template
     job_featurizer.online_template_featurizer = online_template_featurizer
@@ -196,6 +200,20 @@ def test_no_template_returns_no_features_for_the_dummy_path():
     )
 
     assert features == {}
+
+
+def test_v1_disabled_templates_keep_one_gap_row_and_zero_padding(monkeypatch):
+    features = _features(
+        monkeypatch,
+        _protein("A", 0, "ACDEFG"),
+        [_chain_entry("ACDEFG")],
+        model_name="opendde_v1",
+        use_template=False,
+    )
+    aatype = features["template_aatype"]
+    assert aatype.shape == (_NUM_TEMPLATES, 6)
+    assert (aatype[0] == _GAP).all()
+    assert not aatype[1:].any()
 
 
 @pytest.mark.parametrize("use_template", [False, True])

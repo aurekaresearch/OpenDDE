@@ -4,12 +4,32 @@
 import importlib.util
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
+
+from packaging.requirements import Requirement
 
 from opendde import __version__
 from opendde.config.model_manifest import load_model_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_gpu_extra_selects_compatible_kernel_on_linux():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    gpu = project["optional-dependencies"]["gpu"]
+    kernel = next(r for r in map(Requirement, gpu) if r.name == "opendde-kernel")
+    assert "1.1.0" not in kernel.specifier
+    assert "1.1.1" in kernel.specifier
+    assert "1.2.0" in kernel.specifier
+    assert "2.0.0" not in kernel.specifier
+    for arch in ("x86_64", "aarch64"):
+        env = {"platform_system": "Linux", "platform_machine": arch}
+        assert kernel.marker.evaluate(env)
+        assert not kernel.marker.evaluate({**env, "platform_system": "Darwin"})
+    assert not kernel.marker.evaluate(
+        {"platform_system": "Linux", "platform_machine": "ppc64le"}
+    )
 
 
 def load_repository_script(module_name: str):

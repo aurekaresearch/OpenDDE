@@ -6,6 +6,34 @@ User-facing changes to OpenDDE are documented here.
 
 No changes yet.
 
+## [2.0.1] - 2026-12-30
+
+### Fixed
+
+- Restored the original `opendde_v1` encoding when templates are disabled.
+  The first row now represents gaps and the remaining rows are zero-padded,
+  as expected by the v1 checkpoints.
+
+### Changed
+
+- The `opendde[gpu]` extra now installs `opendde-kernel>=1.1.1,<2` on Linux
+  x86_64 and ARM64 (`aarch64`). Kernel 1.1.1 removes the exact OpenDDE 2.0.0
+  requirement from its prediction command, so the two packages can receive
+  compatible updates independently.
+
+### Recommended upgrade
+
+We recommend upgrading for faster `opendde_v2` inference and lower peak GPU
+memory use, especially for large complexes. In [six OpenBench tasks](https://github.com/aurekaresearch/OpenDDE-Kernel/blob/v1.1.0/README.md#single-gpu-inference-vs-opendde-kernel-100)
+on a single NVIDIA A800 (80 GB), OpenDDE-Kernel 1.1.0 release candidates
+delivered **1.41×–1.95× steady-state inference speedups** and **64%–68% lower
+peak GPU memory usage** versus Kernel 1.0.0. These are per-task medians
+with attention compression and early stopping disabled.
+
+```bash
+python -m pip install --upgrade "opendde[gpu]==2.0.1"
+```
+
 ## [2.0.0] - 2026-12-01
 
 ### Added
@@ -294,7 +322,8 @@ For installation and upgrade commands, see the
 
 - Initial PyPI bootstrap release of the `opendde` package name.
 
-[Unreleased]: https://github.com/aurekaresearch/OpenDDE/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/aurekaresearch/OpenDDE/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/aurekaresearch/OpenDDE/releases/tag/v2.0.1
 [2.0.0]: https://github.com/aurekaresearch/OpenDDE/releases/tag/v2.0.0
 [1.2.0]: https://github.com/aurekaresearch/OpenDDE/releases/tag/v1.2.0
 [1.1.1]: https://github.com/aurekaresearch/OpenDDE/releases/tag/v1.1.1
